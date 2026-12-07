@@ -1633,8 +1633,11 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             const user = Buffer.from(userHex, "hex").toString(); const host = Buffer.from(hostHex, "hex").toString();
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(user) || !user) continue;
             const role = isRole === "Y";
+            const builtInPublicRole = role && user.toUpperCase() === "PUBLIC";
             const identity = role ? sqlLiteral(user) : `${sqlLiteral(user)}@${sqlLiteral(host)}`;
-            const create = role ? `CREATE ROLE ${sqlLiteral(user)}` : accountCreationStatement(await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW CREATE USER ${identity}`]));
+            // MariaDB's PUBLIC role is built in and cannot be recreated. Its
+            // grants are still included and reapplied to the candidate server.
+            const create = builtInPublicRole ? "" : role ? `CREATE ROLE ${sqlLiteral(user)}` : accountCreationStatement(await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW CREATE USER ${identity}`]));
             const grants = (await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW GRANTS FOR ${identity}`])).trim().split("\n").filter(Boolean).sort();
             accounts.push({ user, host, role, create, grants });
         }
@@ -1644,6 +1647,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         // All selected identities are established before inter-account role grants.
         for (const account of accounts) {
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(account.user) || !account.user) throw new Error("Protected database accounts cannot be replaced by a backup.");
+            if (account.role && account.user.toUpperCase() === "PUBLIC") continue;
             const identity = account.role ? sqlLiteral(account.user) : `${sqlLiteral(account.user)}@${sqlLiteral(account.host)}`;
             const drop = replace ? `DROP ${account.role ? 'ROLE' : 'USER'} IF EXISTS ${identity};` : '';
             await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-e", `${drop} ${account.create};`]);
@@ -1656,6 +1660,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
     async removeBackupAccounts(accounts: Awaited<ReturnType<DockerRuntimeController["backupAccounts"]>>) {
         for (const account of accounts) {
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(account.user) || !account.user) throw new Error("Protected database account.");
+            if (account.role && account.user.toUpperCase() === "PUBLIC") continue;
             const identity = account.role ? sqlLiteral(account.user) : `${sqlLiteral(account.user)}@${sqlLiteral(account.host)}`;
             await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-e", `DROP ${account.role ? 'ROLE' : 'USER'} IF EXISTS ${identity}`]);
         }
@@ -2853,10 +2858,14 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         return JSON.parse(await this.docker(["inspect", ...ids])).some((row: { NetworkSettings?: { Ports?: Record<string, Array<{ HostIp: string; HostPort: string }> | null> } }) =>
             Object.values(row.NetworkSettings?.Ports ?? {}).some(bindings => bindings?.some(binding => binding.HostIp === "127.0.0.1" && Number(binding.HostPort) === port)));
     }
-    private async prepareDatabase(state: AppState, exposePort = true) {
+    private async prepareDatabase(state: AppState, exposePort = true, recoverMigrationState = true) {
         if (this.databaseOwner) return;
-        await this.recoverIncompleteDatabaseCutover();
-        await this.restoreDatabaseMigrationFreeze();
+        // Promotion has already journaled its own switching phase. Do not
+        // mistake that in-flight transaction for a crash on this same call.
+        if (recoverMigrationState) {
+            await this.recoverIncompleteDatabaseCutover();
+            await this.restoreDatabaseMigrationFreeze();
+        }
         await fs.mkdir(this.databaseRoot, { recursive: true });
         await this.preserveLegacyDatabaseCompose();
         await fs.mkdir(this.databaseDataPath, { recursive: true });
@@ -3066,7 +3075,7 @@ networks:
             if (row.State?.Running) await this.docker(["stop", "--time", "60", ids[0]]);
             await this.docker(["rm", ids[0]]);
             await this.setDatabaseDataPath(newDataPath);
-            await this.prepareDatabase(state, false);
+            await this.prepareDatabase(state, false, false);
             await this.startDatabase();
             await this.databaseCompose(["exec", "-T", "mariadb", "mariadb-check", "--check", "--all-databases"]);
             await this.backupDatabaseMetadata();

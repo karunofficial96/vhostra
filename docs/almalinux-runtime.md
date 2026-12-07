@@ -53,14 +53,14 @@ Development verification passed for HTTPS, PHP, permalink routing, manual
 renewal, and optional HTTP-to-HTTPS redirects in isolated containers for all
 three web servers. Redirects use each Site's canonical hostname and configured
 HTTPS port, preserve paths and queries, and are only generated for a Site with
-HTTPS enabled and a valid certificate. The native trust-store mutation and
-post-mutation status check still require platform acceptance on macOS, Windows
-and Linux. Browsers with independent certificate stores may need a separate
-browser-specific trust step. Native trust-store mutation and post-mutation
-verification still require platform acceptance on macOS, Windows and Linux. Do
-not interpret this as a release-ready cross-platform trust workflow. Never
-bypass certificate validation or remove operating-system protections to make a
-local certificate appear trusted.
+HTTPS enabled and a valid certificate. On macOS, the Vhostra consent flow added
+an isolated test CA to the current-user login keychain, confirmed its exact
+fingerprint as trusted, then removed that same root and confirmed it was absent.
+Windows and Linux native trust installation/removal still need platform
+acceptance. Browsers with independent certificate stores may need a separate
+browser-specific trust step. Do not interpret this as a release-ready
+cross-platform trust workflow. Never bypass certificate validation or remove
+operating-system protections to make a local certificate appear trusted.
 
 ## Framework tooling status
 
@@ -75,8 +75,10 @@ runner can reach the configured MariaDB network and normal network egress for
 explicit Composer or WP-CLI commands; Vhostra does not run package or Site
 commands automatically. Commands can modify the selected Site, so keep a
 separate backup before destructive work. The runner does not mount other Site
-roots. Windows file-owner mapping and the full command workflow still need
-native platform acceptance testing.
+roots. Isolated integration verification exercised signed WP-CLI commands,
+Composer, MariaDB access, PHP/server switching, a Laravel install/migration and
+route serving. Windows file-owner mapping and the full command workflow still
+need native platform acceptance testing.
 
 Laravel Sites can use an existing project root, selected PHP CLI, Composer,
 database connection, configured rewrites and local HTTPS. When Vhostra finds
