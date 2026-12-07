@@ -66,7 +66,7 @@ export async function localTrustStatus(caPath: string, platform = process.platfo
 
 export async function changeLocalTrust(caPath: string, action: 'install' | 'remove', platform = process.platform) {
   const ca = await readCa(caPath)
-  if (new Date(ca.validTo).getTime() <= Date.now()) throw new Error('The Vhostra certificate authority has expired. Rotate it with explicit user consent before changing device trust.')
+  if (action === 'install' && new Date(ca.validTo).getTime() <= Date.now()) throw new Error('The Vhostra certificate authority has expired. Rotate it with explicit user consent before installing device trust.')
   const thumbprint = ca.fingerprint.replaceAll(':', '').toUpperCase()
   if (platform === 'darwin') {
     const keychain = path.join(os.homedir(), 'Library/Keychains/login.keychain-db')

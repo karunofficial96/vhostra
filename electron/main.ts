@@ -429,7 +429,7 @@ function registerIpc() {
         "cancel-backup-preview", "export-full-backup", "compare-backup-database", "repair-site", "finish-onboarding", "reset-app", "edit-hosts", "restore-backup", "setup-onboarding", "save-onboarding", "apply-native-import", "save-settings", "add-site", "update-site", "remove-site", "sync-all-hosts", "sync-hosts",
         "set-vhost-rewrite", "set-vhost-https-redirect", "import-configuration", "start-services", "stop-services", "restart-services",
         "reload-web-server", "set-optional-service", "control-managed-service", "manage-php-extension",
-        "configure-cwebp", "create-database", "update-database-access", "import-database", "export-database", "export-production-database", "export-site-configuration", "repair-database", "delete-database", "run-site-command", "quit-application",
+        "configure-cwebp", "create-database", "update-database-access", "import-database", "export-database", "export-production-database", "export-site-configuration", "repair-database", "delete-database", "run-site-command", "rotate-local-certificate-authority", "quit-application",
     ]);
     const handle = (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => ipcMain.handle(channel, async (event, ...args) => {
         const mutating = migrationMutations.has(channel.replace("vhostra:", ""));
@@ -843,6 +843,36 @@ function registerIpc() {
         const status = await localCertificateStatus();
         if (!status.certificateValid) throw new Error('The renewed certificate did not validate; the previous certificate remains in place and the renewal request is retained for retry.');
         return status;
+    });
+    handle('vhostra:rotate-local-certificate-authority', async (event) => {
+        const state = await store.getState();
+        if (!state.virtualHosts.some(host => !host.builtIn && host.https.enabled)) throw new Error('Enable local HTTPS on a Site before rotating the Vhostra certificate authority.');
+        const before = await localCertificateStatus();
+        if (!before.fingerprint) throw new Error(before.message);
+        const owner = BrowserWindow.fromWebContents(event.sender);
+        if (!owner) throw new Error('The Vhostra window is unavailable.');
+        const choice = await dialog.showMessageBox(owner, {
+            type: 'warning',
+            title: 'Rotate Vhostra local certificate authority?',
+            message: 'Create a new local HTTPS certificate authority for Vhostra?',
+            detail: 'This replaces Vhostra’s current local root certificate and renews its server certificate. Sites may show a browser warning until the new root is trusted. If the old root was trusted, Vhostra will ask the operating system to remove only that root and add the new one. Other certificates are not changed.',
+            buttons: ['Rotate Certificate Authority', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+        });
+        if (choice.response !== 0) return before;
+        const marker = path.join(store.layout.certificates.directory, 'rotate-ca-now');
+        await fs.mkdir(store.layout.certificates.directory, { recursive: true, mode: 0o700 });
+        await fs.writeFile(marker, '', { mode: 0o600 });
+        await services.restart();
+        const after = await localCertificateStatus();
+        if (!after.fingerprint || after.fingerprint === before.fingerprint || !after.certificateValid) {
+            throw new Error('The new Vhostra certificate authority or server certificate did not validate. The active certificate authority was retained or the rotation request remains available for retry.');
+        }
+        if (before.trusted) {
+            const previous = path.join(store.layout.certificates.public, `previous-ca-${before.fingerprint}.pem`);
+            await changeLocalTrust(previous, 'remove');
+            await changeLocalTrust(path.join(store.layout.certificates.public, 'ca.pem'), 'install');
+        }
+        return localCertificateStatus();
     });
     handle('vhostra:change-local-certificate-trust', async (event, action: 'install' | 'remove') => {
         if (action !== 'install' && action !== 'remove') throw new Error('Invalid local certificate trust action.');

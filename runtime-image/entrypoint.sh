@@ -147,32 +147,136 @@ sed -Ei '/^rewrite[[:space:]]*\{/,/^\}/ s/^[[:space:]]*enable[[:space:]]+0[[:spa
 
 if [ "${VHOSTRA_HTTPS:-false}" = true ]; then
   cert_root=/etc/vhostra/certificates
-  mkdir -p "$cert_root/public" "$cert_root/private" "$cert_root/versions"
+  mkdir -p "$cert_root/public" "$cert_root/private" "$cert_root/versions" "$cert_root/ca-versions"
   chmod 0700 /etc/vhostra/certificates/private
   names="${VHOSTRA_TLS_NAMES:?}"
   ca_key="$cert_root/private/ca.key"
   ca_cert="$cert_root/public/ca.pem"
-  if [ ! -e "$ca_key" ] && [ ! -e "$ca_cert" ]; then
-    umask 077
-    openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Vhostra Local Development CA" \
-      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
-      -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-      -keyout "$ca_key.new" -out "$ca_cert.new"
-    mv "$ca_key.new" "$ca_key"
-    mv "$ca_cert.new" "$ca_cert"
-    chmod 0600 "$ca_key"
-    umask 022
-  fi
-  # A missing or invalid half of the authority is a hard failure: silently
-  # creating another CA would invalidate device trust without user consent.
-  test -s "$ca_key" && test -s "$ca_cert" || { echo 'Vhostra certificate authority is incomplete; manual recovery is required.' >&2; exit 66; }
-  openssl x509 -in "$ca_cert" -checkend 86400 -noout >/dev/null 2>&1 || { echo 'Vhostra certificate authority has expired or is invalid; explicit CA rotation is required.' >&2; exit 66; }
+  current_ca="$cert_root/current-ca"
+  verify_ca_pair() {
+    key="$1"; certificate="$2"; allow_expired="${3:-false}"
+    valid=false
+    openssl x509 -in "$certificate" -noout >/dev/null 2>&1 &&
+      { [ "$allow_expired" = true ] || openssl x509 -in "$certificate" -checkend 86400 -noout >/dev/null 2>&1; } &&
+      openssl x509 -in "$certificate" -noout -ext basicConstraints | grep -q 'CA:TRUE' &&
+      openssl pkey -in "$key" -pubout > "$key.pub" 2>/dev/null &&
+      openssl x509 -in "$certificate" -pubkey -noout > "$certificate.pub" 2>/dev/null &&
+      cmp -s "$key.pub" "$certificate.pub" && valid=true
+    rm -f "$key.pub" "$certificate.pub"
+    [ "$valid" = true ]
+  }
   verify_tls_pair() {
     key="$1"; certificate="$2"
     openssl pkey -in "$key" -pubout > "$key.pub" 2>/dev/null &&
       openssl x509 -in "$certificate" -pubkey -noout > "$certificate.pub" 2>/dev/null &&
       cmp -s "$key.pub" "$certificate.pub"
   }
+  ca_fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/.*=//;s/://g' | tr 'A-F' 'a-f'; }
+  ca_trust_fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//;s/://g' | tr 'a-f' 'A-F'; }
+  activate_ca() {
+    stage="$1"; expected="$2"
+    target="$cert_root/ca-versions/ca-$expected"
+    if [ -e "$target" ]; then rm -rf "$stage"; else mv "$stage" "$target"; fi
+    ln -s "ca-versions/ca-$expected" "$cert_root/current-ca.new-$$"
+    mv -Tf "$cert_root/current-ca.new-$$" "$current_ca"
+    ln -sfn ../current-ca/ca.key "$ca_key"
+    ln -sfn ../current-ca/ca.pem "$ca_cert"
+  }
+  rotating_ca=false
+  [ -e "$cert_root/rotate-ca-now" ] && rotating_ca=true
+
+  # Migrate the original fixed CA files to a versioned identity once. The
+  # stable paths remain symlinks for existing configuration and trust code.
+  if [ ! -L "$current_ca" ] && { [ -e "$ca_key" ] || [ -e "$ca_cert" ]; }; then
+    verify_ca_pair "$ca_key" "$ca_cert" "$rotating_ca" || { echo 'Vhostra certificate authority is incomplete or invalid; manual recovery is required.' >&2; exit 66; }
+    legacy_fp="$(ca_fingerprint "$ca_cert")"
+    legacy_dir="$cert_root/ca-versions/ca-$legacy_fp"
+    mkdir -m 0700 "$legacy_dir"
+    mv "$ca_key" "$legacy_dir/ca.key"
+    mv "$ca_cert" "$legacy_dir/ca.pem"
+    chmod 0600 "$legacy_dir/ca.key"
+    chmod 0644 "$legacy_dir/ca.pem"
+    ln -s "ca-versions/ca-$legacy_fp" "$current_ca"
+    ln -s ../current-ca/ca.key "$ca_key"
+    ln -s ../current-ca/ca.pem "$ca_cert"
+  fi
+
+  if [ ! -e "$current_ca" ]; then
+    umask 077
+    ca_stage="$cert_root/ca-versions/.new-$$"
+    mkdir -m 0700 "$ca_stage"
+    if ! openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Vhostra Local Development CA" \
+      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+      -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+      -keyout "$ca_stage/ca.key" -out "$ca_stage/ca.pem" || ! verify_ca_pair "$ca_stage/ca.key" "$ca_stage/ca.pem"; then
+      rm -rf "$ca_stage"; echo 'Vhostra certificate authority generation failed.' >&2; exit 66
+    fi
+    chmod 0600 "$ca_stage/ca.key"
+    chmod 0644 "$ca_stage/ca.pem"
+    activate_ca "$ca_stage" "$(ca_fingerprint "$ca_stage/ca.pem")"
+    umask 022
+  fi
+
+  test -s "$ca_key" && test -s "$ca_cert" && verify_ca_pair "$ca_key" "$ca_cert" "$rotating_ca" || { echo 'Vhostra certificate authority is incomplete or invalid; manual recovery is required.' >&2; exit 66; }
+  if [ -e "$cert_root/rotate-ca-now" ]; then
+    requested="$(cat "$cert_root/rotate-ca-now" 2>/dev/null || true)"
+    active="$(ca_fingerprint "$ca_cert")"
+    # A matching fingerprint means a prior start completed the atomic switch
+    # before it was interrupted while cleaning up the request marker.
+    if [ "$requested" = "$active" ]; then
+      rm -f "$cert_root/rotate-ca-now"
+    else
+      umask 077
+      ca_stage="$cert_root/ca-versions/.new-$$"
+      mkdir -m 0700 "$ca_stage"
+      if ! openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Vhostra Local Development CA" \
+        -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -keyout "$ca_stage/ca.key" -out "$ca_stage/ca.pem" || ! verify_ca_pair "$ca_stage/ca.key" "$ca_stage/ca.pem"; then
+        rm -rf "$ca_stage"; echo 'Vhostra certificate authority rotation failed; the existing authority remains active.' >&2; exit 66
+      fi
+      chmod 0600 "$ca_stage/ca.key"
+      chmod 0644 "$ca_stage/ca.pem"
+      next="$(ca_fingerprint "$ca_stage/ca.pem")"
+      leaf_stage="$cert_root/versions/.rotate-$$"
+      mkdir -m 0700 "$leaf_stage"
+      if ! openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -addext "subjectAltName=$names" \
+        -keyout "$leaf_stage/server.key" -out "$leaf_stage/server.csr"; then
+        rm -rf "$ca_stage" "$leaf_stage"; echo 'Vhostra server certificate staging failed; the existing authority remains active.' >&2; exit 67
+      fi
+      cat > "$leaf_stage/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=$names
+EOF
+      if ! openssl x509 -req -in "$leaf_stage/server.csr" -CA "$ca_stage/ca.pem" -CAkey "$ca_stage/ca.key" \
+        -CAserial "$ca_stage/ca.srl" -CAcreateserial -days 90 -sha256 -extfile "$leaf_stage/server.ext" -out "$leaf_stage/server.pem" \
+        || ! openssl verify -CAfile "$ca_stage/ca.pem" "$leaf_stage/server.pem" >/dev/null \
+        || ! openssl x509 -checkend 2592000 -noout -in "$leaf_stage/server.pem" >/dev/null \
+        || ! verify_tls_pair "$leaf_stage/server.key" "$leaf_stage/server.pem"; then
+        rm -rf "$ca_stage" "$leaf_stage"; echo 'Vhostra server certificate validation failed; the existing authority remains active.' >&2; exit 67
+      fi
+      prior="$(ca_trust_fingerprint "$ca_cert")"
+      cp "$ca_cert" "$cert_root/public/previous-ca-$prior.pem.new"
+      chmod 0644 "$cert_root/public/previous-ca-$prior.pem.new"
+      mv -f "$cert_root/public/previous-ca-$prior.pem.new" "$cert_root/public/previous-ca-$prior.pem"
+      printf '%s' "$next" > "$cert_root/rotate-ca-now.new"
+      mv -f "$cert_root/rotate-ca-now.new" "$cert_root/rotate-ca-now"
+      activate_ca "$ca_stage" "$next"
+      version="$(date +%s)-$$"
+      mv "$leaf_stage" "$cert_root/versions/$version"
+      ln -s "versions/$version" "$cert_root/current.new-$$"
+      mv -Tf "$cert_root/current.new-$$" "$cert_root/current"
+      ln -sfn ../current/server.pem "$cert_root/public/localhost.pem"
+      ln -sfn ../current/server.key "$cert_root/private/localhost.key"
+      printf '%s' "$names" > "$cert_root/public/names.txt.new"
+      mv -f "$cert_root/public/names.txt.new" "$cert_root/public/names.txt"
+      rm -f "$cert_root/current/server.csr" "$cert_root/current/server.ext" "$cert_root/current/server.key.pub" "$cert_root/current/server.pem.pub"
+      rm -f "$cert_root/rotate-ca-now"
+      umask 022
+    fi
+  fi
   saved="$(cat "$cert_root/public/names.txt" 2>/dev/null || true)"
   current="$cert_root/current"
   if [ "$saved" != "$names" ] || [ -e "$cert_root/renew-now" ] || [ ! -s "$current/server.pem" ] || ! openssl x509 -checkend 2592000 -noout -in "$current/server.pem" >/dev/null 2>&1 || ! openssl verify -CAfile "$ca_cert" "$current/server.pem" >/dev/null 2>&1 || ! verify_tls_pair "$current/server.key" "$current/server.pem"; then

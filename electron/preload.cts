@@ -58,6 +58,7 @@ const api = Object.freeze({
   localCertificateTrust: () => ipcRenderer.invoke('vhostra:local-certificate-trust'),
   changeLocalCertificateTrust: (action: 'install' | 'remove') => ipcRenderer.invoke('vhostra:change-local-certificate-trust', action),
   renewLocalCertificate: (vhostId: string) => ipcRenderer.invoke('vhostra:renew-local-certificate', vhostId),
+  rotateLocalCertificateAuthority: () => ipcRenderer.invoke('vhostra:rotate-local-certificate-authority'),
   setOptionalService: (id: 'redis' | 'memcached', enabled: boolean) => ipcRenderer.invoke('vhostra:set-optional-service', id, enabled),
   listManagedServices: () => ipcRenderer.invoke('vhostra:list-managed-services'),
   controlManagedService: (id: 'web' | 'mariadb' | 'redis' | 'memcached', action: 'start' | 'stop' | 'restart') => ipcRenderer.invoke('vhostra:control-managed-service', id, action),

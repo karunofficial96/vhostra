@@ -40,8 +40,14 @@ permissions. HTTPS can be enabled per Site and is generated for OpenLiteSpeed,
 Apache and Nginx. At runtime start, certificates are checked and renewed when
 they have 30 days or less remaining; new certificates are staged and validated
 before an atomic active-certificate switch. Failed renewal retains the prior
-certificate. The Site panel exposes certificate status, renewal, and explicit
-native device trust actions on macOS, Windows and Linux.
+certificate. The Site panel exposes certificate status, renewal, explicit local
+CA rotation, and native device trust actions on macOS, Windows and Linux. CA
+rotation requires confirmation, stages and validates a new CA, atomically
+switches the versioned CA identity, renews the server certificate, and retains
+the prior public root so only that root can be removed from the device trust
+store. If the prior root was trusted, Vhostra requests its removal and
+installation of the new root after rotation; a platform authorization prompt
+may appear. CA rotation is user initiated rather than a background process.
 
 Development verification passed for HTTPS, PHP, permalink routing, manual
 renewal, and optional HTTP-to-HTTPS redirects in isolated containers for all
@@ -50,11 +56,11 @@ HTTPS port, preserve paths and queries, and are only generated for a Site with
 HTTPS enabled and a valid certificate. The native trust-store mutation and
 post-mutation status check still require platform acceptance on macOS, Windows
 and Linux. Browsers with independent certificate stores may need a separate
-browser-specific trust step. Safe root CA rotation is not implemented; an
-expired CA causes Vhostra to stop and require manual recovery rather than
-silently replacing a trusted root. Do not interpret this as a release-ready
-cross-platform trust workflow. Never bypass certificate validation or remove
-operating-system protections to make a local certificate appear trusted.
+browser-specific trust step. Native trust-store mutation and post-mutation
+verification still require platform acceptance on macOS, Windows and Linux. Do
+not interpret this as a release-ready cross-platform trust workflow. Never
+bypass certificate validation or remove operating-system protections to make a
+local certificate appear trusted.
 
 ## Framework tooling status
 

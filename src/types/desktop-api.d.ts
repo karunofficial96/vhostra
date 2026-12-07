@@ -74,6 +74,7 @@ export interface VhostraDesktopApi {
   localCertificateTrust(): Promise<LocalTrustStatus>
   changeLocalCertificateTrust(action: 'install' | 'remove'): Promise<LocalTrustStatus>
   renewLocalCertificate(vhostId: string): Promise<LocalTrustStatus>
+  rotateLocalCertificateAuthority(): Promise<LocalTrustStatus>
   setOptionalService(id: 'redis' | 'memcached', enabled: boolean): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: string }>>
   listManagedServices(): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: 'running' | 'stopped' | 'starting' | 'stopping' | 'restarting' | 'failed' | 'unhealthy' | 'disabled' | 'unavailable' }>>
   controlManagedService(id: 'web' | 'mariadb' | 'redis' | 'memcached', action: 'start' | 'stop' | 'restart'): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: string }>>
