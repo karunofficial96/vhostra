@@ -41,7 +41,7 @@ async function strictCommand(file: string, args: string[]) {
   catch (error) {
     const result = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string }
     if (typeof result.code === 'number') {
-      const detail = `${result.stderr ?? ''}\n${result.stdout ?? ''}`.split(/\r?\n/).map(line => line.trim()).find(Boolean)
+      const detail = `${result.stderr ?? ''}\n${result.stdout ?? ''}`.replace(/#< CLIXML/g, '').replace(/<[^>]*>/g, ' ').split(/\r?\n/).map(line => line.trim()).find(Boolean)
         ?.replace(/(?:[a-z]:\\|\/)[^\s'"`]+/gi, '<path>').slice(0, 180)
       throw new Error(`Native certificate trust command failed (exit code ${result.code})${detail ? `: ${detail}` : '.'}`)
     }
@@ -58,7 +58,7 @@ function windowsTrustCommand(action: 'install' | 'remove', caPath: string, finge
   const command = action === 'install'
     ? `$ErrorActionPreference='Stop'; Import-Certificate -FilePath ${pathLiteral} -CertStoreLocation 'Cert:\\CurrentUser\\Root' -Confirm:$false -ErrorAction Stop | Out-Null`
     : `$ErrorActionPreference='Stop'; $certificatePath='Cert:\\CurrentUser\\Root\\${fingerprint}'; if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath -Force -ErrorAction Stop }`
-  return ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
+  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
 }
 
 function commandOutputHasFingerprint(output: string, fingerprint: string) {
