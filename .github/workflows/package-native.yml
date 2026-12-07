@@ -66,9 +66,31 @@ jobs:
           git rev-parse --verify "refs/tags/$RELEASE_TAG"
       - run: npm ci
       - run: npm run build
+      - name: Verify native Windows and Linux local CA trust and removal
+        if: matrix.label == 'windows-x64' || matrix.label == 'linux-x64'
+        shell: bash
+        run: |
+          ca_root="$(mktemp -d)"
+          trap 'rm -rf "$ca_root"' EXIT
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+            -keyout "$ca_root/test-ca.key" -out "$ca_root/test-ca.pem" -days 2 \
+            -subj '/CN=Vhostra Local Development CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          if [ '${{ matrix.platform }}' = linux ]; then
+            mkdir "$ca_root/bin"
+            printf '#!/bin/sh\nexec sudo "$@"\n' > "$ca_root/bin/pkexec"
+            chmod 700 "$ca_root/bin/pkexec"
+            PATH="$ca_root/bin:$PATH" node test/platform-local-trust-smoke.mjs "$ca_root/test-ca.pem" linux
+          else
+            node test/platform-local-trust-smoke.mjs "$ca_root/test-ca.pem" win32
+          fi
       - name: Install RPM inspection tool
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y rpm
+        run: |
+          packages=(rpm)
+          if [ '${{ matrix.label }}' = linux-x64 ]; then packages+=(p11-kit-tools); fi
+          sudo apt-get update && sudo apt-get install -y "${packages[@]}"
       - name: Build native packages
         shell: bash
         env:
