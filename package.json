@@ -122,22 +122,23 @@
     "package:win": "npm run build && electron-builder --win nsis --x64 --arm64 --publish never",
     "package:linux": "npm run build && electron-builder --linux rpm deb AppImage --x64 --arm64 --publish never"
   },
-  "dependencies": {},
   "devDependencies": {
     "@electron/asar": "3.4.1",
     "@tailwindcss/vite": "^4.0.9",
-    "@vitejs/plugin-react": "^4.3.4",
-    "lucide-react": "^0.468.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "vite": "^6.1.0",
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
     "electron": "^44.4.5",
     "electron-builder": "^26.15.6",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
     "tailwindcss": "^4.0.9",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
   },
   "homepage": "https://github.com/karunofficial96/vhostra",
   "repository": {
