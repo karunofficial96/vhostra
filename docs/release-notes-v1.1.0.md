@@ -1,6 +1,6 @@
 # Vhostra 1.1.0
 
-> Candidate release notes. This version has not been published; native platform verification is still in progress.
+> Release candidate. Publication is pending an interactive Windows local trust install/remove check; no release has been published.
 
 Vhostra 1.1.0 adds locally trusted HTTPS, certificate renewal, and a site-scoped command line while moving the managed web and database runtime to AlmaLinux 10.
 
