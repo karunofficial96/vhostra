@@ -25,9 +25,47 @@ known configured persistence directory are copied into host-backed storage;
 unsupported external ACL/include files or ambiguous/relative persistence paths
 cause migration to stop before promotion.
 
-The MariaDB image and persistent data are not migrated as part of this runtime
-change. SSL and WP-CLI remain outside this phase. Repository package versions
-will need deliberate review when updating the pinned AlmaLinux or Redis build.
+The independent MariaDB image also uses AlmaLinux 10.3 and has a separate,
+explicit isolated logical migration. See [AlmaLinux MariaDB runtime](almalinux-mariadb.md)
+for backup, restore, cutover, recovery and supported series details. The old
+raw data directory and local recovery material are retained; old and new
+MariaDB processes never share a writable data directory.
+
+## Local HTTPS status
+
+The current development implementation creates a per-installation local CA
+and a 90-day SAN certificate for configured local Site hostnames. Private keys
+are stored under Vhostra's local certificate directory with restrictive file
+permissions. HTTPS can be enabled per Site and is generated for OpenLiteSpeed,
+Apache and Nginx. At runtime start, certificates are checked and renewed when
+they have 30 days or less remaining; new certificates are staged and validated
+before an atomic active-certificate switch. Failed renewal retains the prior
+certificate. The Site panel exposes certificate status, renewal, and explicit
+native device trust actions on macOS, Windows and Linux.
+
+Development verification passed for HTTPS, PHP, permalink routing and manual
+renewal in isolated containers for all three web servers. The native trust
+store mutation and post-mutation status check still require platform acceptance
+on macOS, Windows and Linux. Browsers with independent certificate stores may
+need a separate browser-specific trust step. Root CA rotation, optional HTTP to
+HTTPS redirection, and the WP-CLI site terminal are not implemented yet. Do not
+interpret this development work as completion of those features or as a
+release-ready SSL workflow. Never bypass certificate validation or remove
+operating-system protections to make a local certificate appear trusted.
+
+## Framework tooling status
+
+The runtime includes selectable PHP CLI packages along with the PHP web
+handlers, and supports custom document roots and the configured front-controller
+rewrite behavior for non-WordPress Sites. Composer and WP-CLI are not currently
+installed in the runtime, and Vhostra does not provide a per-Site terminal.
+Laravel applications can be served from an existing project root, but creating
+or managing a Laravel dependency tree from within Vhostra is not yet supported.
+Do not run a host Composer installation against a container-only PHP runtime
+without checking platform and extension compatibility first.
+
+Repository package versions need deliberate review when updating the pinned
+AlmaLinux, MariaDB or Redis builds.
 
 References: [Remi Redis 8.0 EL10 RPM stream](https://blog.remirepo.net/post/2025/07/25/Redis-version-8.0)
 and [Redis's AlmaLinux/Rocky 10 build instructions](https://redis.io/docs/latest/operate/oss_and_stack/install/build-stack/almalinux-rocky-10/).

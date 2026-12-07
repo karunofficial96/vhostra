@@ -1,5 +1,6 @@
 import type { ConfigurationExportRequest, StorageLayout } from './storage'
 import type { RuntimeSnapshot, Site, VhostraSettings, VhostraState, WebServer } from './domain'
+export interface LocalTrustStatus { available: boolean; trusted: boolean; fingerprint?: string; expiresAt?: string; certificateExpiresAt?: string; certificateValid?: boolean; store: string; message: string }
 
 export interface SiteInput { vhostId?: string; name: string; documentRoot: string; url: string; framework?: string; database?: { name: string; importExpected: boolean }; aliases?: string[] }
 export interface SiteUpdate extends SiteInput { id: string }
@@ -67,6 +68,9 @@ export interface VhostraDesktopApi {
   checkPort(port: number): Promise<{ port: number; available: boolean; owner: string | null }>
   findAvailablePort(port: number): Promise<number>
   reloadWebServer(): Promise<void>
+  localCertificateTrust(): Promise<LocalTrustStatus>
+  changeLocalCertificateTrust(action: 'install' | 'remove'): Promise<LocalTrustStatus>
+  renewLocalCertificate(vhostId: string): Promise<LocalTrustStatus>
   setOptionalService(id: 'redis' | 'memcached', enabled: boolean): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: string }>>
   listManagedServices(): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: 'running' | 'stopped' | 'starting' | 'stopping' | 'restarting' | 'failed' | 'unhealthy' | 'disabled' | 'unavailable' }>>
   controlManagedService(id: 'web' | 'mariadb' | 'redis' | 'memcached', action: 'start' | 'stop' | 'restart'): Promise<Array<{ id: 'web' | 'mariadb' | 'redis' | 'memcached'; label: string; enabled: boolean; state: string }>>

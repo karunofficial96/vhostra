@@ -43,6 +43,7 @@ import { checkDocker, dockerDesktopApplication, dockerInstallUrl, saveDockerExec
 import { checkManualUpdate, detectLinuxInstallFormat, type UpdateResult } from './manual-update.js';
 import { authorizeMacCliLink, ensureOwnedCliLink, removeOwnedCliLink, installAppImageCli, removeAppImageCli } from './cli-integration.js';
 import { changeInstalledWindowsPath, WindowsPathSetupError } from './windows-path.js';
+import { changeLocalTrust, localTrustStatus } from './local-trust.js';
 
 if (!app.isPackaged && process.env.NODE_ENV === "development" && process.env.VHOSTRA_DEV_PROFILE) {
     if (!path.isAbsolute(process.env.VHOSTRA_DEV_PROFILE)) throw new Error("VHOSTRA_DEV_PROFILE must be an absolute local test directory.");
@@ -85,6 +86,9 @@ let systemShutdown = false;
 let loginLaunch = false;
 let migrationProgress: RuntimeSnapshot["progress"];
 let migrationMessage = "";
+function localCertificateStatus() {
+    return localTrustStatus(path.join(store.layout.certificates.public, 'ca.pem'), process.platform, path.join(store.layout.certificates.public, 'localhost.pem'));
+}
 const migrationSeen = new Map<DockerRuntimeController, { id: number; total: number }>();
 function desktopRuntimeSnapshot(): RuntimeSnapshot {
     const snapshot = services.current();
@@ -360,6 +364,15 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
         .getState()
         .then(async (state) => {
             await services.refresh();
+            if (services.current().state === 'running' && state.virtualHosts.some(host => host.https.enabled)) {
+                const certificate = await localCertificateStatus();
+                if (certificate.certificateExpiresAt && Date.parse(certificate.certificateExpiresAt) <= Date.now() + 30 * 24 * 60 * 60 * 1000) {
+                    await fs.mkdir(store.layout.certificates.directory, { recursive: true, mode: 0o700 });
+                    await fs.writeFile(path.join(store.layout.certificates.directory, 'renew-now'), new Date().toISOString(), { mode: 0o600 });
+                    try { await services.restart(); }
+                    catch (error) { reportServiceFailure(error); }
+                }
+            }
             if (store.didMigrateUnifiedSites && services.current().state !== 'unavailable') {
                 try { await services.applyConfiguration(); }
                 catch (error) {
@@ -803,6 +816,37 @@ function registerIpc() {
         if (!host || host.builtIn) throw new Error("Choose an external Site to repair.");
         const mapping = await safelyEnsureHosts([host.hostname, ...host.aliases]);
         await services.applyConfiguration(); return mapping;
+    });
+    handle('vhostra:local-certificate-trust', async () => localCertificateStatus());
+    handle('vhostra:renew-local-certificate', async (_event, vhostId: string) => {
+        if (typeof vhostId !== 'string' || !/^[a-f0-9-]{36}$/i.test(vhostId)) throw new Error('Invalid Site certificate reference.');
+        const state = await store.getState();
+        if (!state.virtualHosts.some(host => host.id === vhostId && host.https.enabled)) throw new Error('Enable HTTPS for this Site before renewing its local certificate.');
+        const marker = path.join(store.layout.certificates.directory, 'renew-now');
+        await fs.mkdir(store.layout.certificates.directory, { recursive: true, mode: 0o700 });
+        await fs.writeFile(marker, new Date().toISOString(), { mode: 0o600 });
+        await services.restart();
+        const status = await localCertificateStatus();
+        if (!status.certificateValid) throw new Error('The renewed certificate did not validate; the previous certificate remains in place and the renewal request is retained for retry.');
+        return status;
+    });
+    handle('vhostra:change-local-certificate-trust', async (event, action: 'install' | 'remove') => {
+        if (action !== 'install' && action !== 'remove') throw new Error('Invalid local certificate trust action.');
+        const status = await localCertificateStatus();
+        if (!status.fingerprint) throw new Error(status.message);
+        const owner = BrowserWindow.fromWebContents(event.sender);
+        if (!owner) throw new Error('The Vhostra window is unavailable.');
+        const install = action === 'install';
+        const choice = await dialog.showMessageBox(owner, {
+            type: 'warning',
+            title: install ? 'Trust Vhostra local HTTPS certificates?' : 'Remove Vhostra local HTTPS trust?',
+            message: install ? 'Add Vhostra’s unique local certificate authority to this device’s trusted roots?' : 'Remove Vhostra’s local certificate authority from this device?',
+            detail: `This affects only Vhostra local development sites. Fingerprint (SHA-1): ${status.fingerprint}. The operating system may request additional authorization.`,
+            buttons: [install ? 'Trust Certificate Authority' : 'Remove Certificate Authority', 'Cancel'],
+            defaultId: 1, cancelId: 1, noLink: true,
+        });
+        if (choice.response !== 0) return localCertificateStatus();
+        return changeLocalTrust(path.join(store.layout.certificates.public, 'ca.pem'), action);
     });
     handle("vhostra:site-details", async (_event, id: string, includeNative = false) => {
         const state = await store.getState(); const site = state.sites.find(site => site.id === id);

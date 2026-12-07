@@ -758,6 +758,15 @@ export class DockerRuntimeController {
     async applyConfiguration() {
         const before = this.snapshot.state;
         if (before === "running") return this.restart();
+        // A stopped runtime must remain stopped while settings or generated
+        // server files change. In particular, do not start MariaDB merely to
+        // validate a configuration edit from the stopped Services screen.
+        if (before === "stopped") {
+            const state = await this.getState();
+            await this.generate(state);
+            await this.cleanGenerated(state);
+            return this.refresh();
+        }
         if (existsSync(this.composeFile) && existsSync(path.join(this.runtimeRoot, "healthy-state.json"))) return this.restart(true);
         await this.generate(await this.getState());
         return this.refresh();
@@ -1682,7 +1691,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             : '';
         if (server === 'apache') {
             const config = apacheConfig(mounts);
-            const secure = host.https.enabled ? config.slice(config.indexOf('<VirtualHost')).replaceAll('<VirtualHost *:8088>', '<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/public/localhost.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/private/localhost.key\n  RequestHeader set X-Forwarded-Proto https') : '';
+            const secure = host.https.enabled ? config.slice(config.indexOf('<VirtualHost')).replaceAll('<VirtualHost *:8088>', '<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https') : '';
             return generatedMarker + warning + config + secure;
         }
         if (server === 'nginx') return generatedMarker + warning + nginxConfig(mounts, host.https.enabled);
@@ -1696,7 +1705,8 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         const maps = openLiteSpeedConfig(mounts);
         const mapping = maps.split('\n').filter(Boolean).map(line => `  ${line}`).join('\n');
         const http = `listener VhostraHTTP {\n  address *:8088\n  secure 0\n${mapping}\n}\n`;
-        const tls = host.https.enabled ? `listener VhostraTLS {\n  address *:8443\n  secure 1\n  keyFile /etc/vhostra/certificates/private/localhost.key\n  certFile /etc/vhostra/certificates/public/localhost.pem\n${mapping}\n}\n` : '';
+        const tlsMapping = openLiteSpeedConfig(mounts.filter(({ host }) => host.https.enabled)).split('\n').filter(Boolean).map(line => `  ${line}`).join('\n');
+        const tls = host.https.enabled ? `listener VhostraTLS {\n  address *:8443\n  secure 1\n  keyFile /etc/vhostra/certificates/current/server.key\n  certFile /etc/vhostra/certificates/current/server.pem\n${tlsMapping}\n}\n` : '';
         const main = `${generatedMarker}# Add these listener and virtualHost blocks to the OpenLiteSpeed server configuration.\n${http}${tls}${openLiteSpeedVirtualHosts(mounts).replace(`/usr/local/lsws/conf/vhostra-sites/${host.id}.conf`, `$SERVER_ROOT/conf/vhosts/${host.id}/vhconf.conf`)}`;
         return { main, vhost: generatedMarker + openLiteSpeedSiteConfig(host, container) };
     }
@@ -2318,8 +2328,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         }
         if (server === "apache") {
             let config = apacheConfig(mounts);
-            if (!this.httpsWarning) config += config.slice(config.indexOf("<VirtualHost")).replaceAll("<VirtualHost *:8088>",
-                "<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/public/localhost.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/private/localhost.key\n  RequestHeader set X-Forwarded-Proto https");
+            if (!this.httpsWarning) config += apacheConfig(mounts.filter(({ host }) => host.https.enabled), true);
             await Promise.all([
                 fs.writeFile(
                     path.join(this.layout.runtime.apache, "vhostra.conf"),
@@ -2353,6 +2362,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 ({ host }) => host.builtIn !== "localhost",
             );
             const main = openLiteSpeedConfig(managedMounts);
+            const tlsMaps = openLiteSpeedConfig(managedMounts.filter(({ host }) => host.https.enabled));
             const virtualHosts = openLiteSpeedVirtualHosts(managedMounts);
             await fs.mkdir(
                 path.join(this.layout.runtime.openLiteSpeed, "sites"),
@@ -2367,6 +2377,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                     generatedMarker + main,
                     { mode: 0o600 },
                 ),
+                fs.writeFile(path.join(this.layout.runtime.openLiteSpeed, "vhostra-tls-maps.conf"), generatedMarker + tlsMaps, { mode: 0o600 }),
                 fs.writeFile(
                     path.join(
                         this.layout.runtime.openLiteSpeed,
@@ -3509,8 +3520,10 @@ function apacheConfig(
         host: AppState["virtualHosts"][number];
         container: string;
     }>,
+    secure = false,
 ) {
-    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:8088>\n  ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
+    const port = secure ? 8443 : 8088;
+    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:${port}>\n  ${secure ? `SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https\n  ` : ''}ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
 }
 function nginxConfig(
     mounts: Array<{
@@ -3519,7 +3532,7 @@ function nginxConfig(
     }>,
     httpsEnabled: boolean,
 ) {
-    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/public/localhost.pem;\n  ssl_certificate_key /etc/vhostra/certificates/private/localhost.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
+    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled && host.https.enabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/current/server.pem;\n  ssl_certificate_key /etc/vhostra/certificates/current/server.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
 }
 function openLiteSpeedConfig(
     mounts: Array<{

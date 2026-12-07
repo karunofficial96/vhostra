@@ -47,6 +47,61 @@ test('canonical native import preserves source, indexes, aliases through generat
     assert.equal(exportedHost.source.raw, undefined); assert.equal(exportedHost.preservedDirectives, undefined)
   } finally { runtime?.dispose(); await rm(root, { recursive: true, force: true }) }
 })
+test('TLS listeners map only Sites with HTTPS enabled for Apache, Nginx, and OpenLiteSpeed', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-site-tls-'))
+  const store = new VhostraStore(root)
+  const runtime = new DockerRuntimeController(store.layout, () => store.getState())
+  try {
+    await store.addSite({ name: 'HTTP only', documentRoot: path.join(root, 'http-site'), url: 'http://http-only.test' })
+    await store.addSite({ name: 'HTTPS enabled', documentRoot: path.join(root, 'https-site'), url: 'https://https-only.test' })
+    const state = await store.getState()
+    runtime.httpsWarning = false
+    for (const server of ['apache', 'nginx', 'openlitespeed']) {
+      state.settings.selectedWebServer = server
+      await runtime.generate(state)
+      if (server === 'openlitespeed') {
+        const maps = await readFile(path.join(store.layout.runtime.openLiteSpeed, 'vhostra-tls-maps.conf'), 'utf8')
+        assert.match(maps, /https-only\.test/)
+        assert.doesNotMatch(maps, /http-only\.test/)
+      } else {
+        const config = await readFile(path.join(store.layout.configuration.generated, `${server}-vhosts.conf`), 'utf8')
+        const hosts = [...config.matchAll(server === 'nginx' ? /server \{[\s\S]*?\n\}/g : /<VirtualHost[\s\S]*?<\/VirtualHost>/g)].map(match => match[0])
+        const httpHost = hosts.find(block => block.includes('http-only.test'))
+        const httpsHost = hosts.find(block => block.includes('https-only.test') && (server === 'nginx' ? /listen 8443 ssl/.test(block) : /<VirtualHost \*:8443>/.test(block)))
+        assert.ok(httpHost); assert.ok(httpsHost)
+        assert.doesNotMatch(httpHost, server === 'nginx' ? /listen 8443 ssl/ : /<VirtualHost \*:8443>/)
+        assert.match(httpsHost, server === 'nginx' ? /listen 8443 ssl/ : /<VirtualHost \*:8443>/)
+      }
+    }
+  } finally { runtime.dispose(); await rm(root, { recursive: true, force: true }) }
+})
+test('configuration changes while stopped regenerate files without starting MariaDB or a candidate runtime', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-stopped-config-'))
+  const store = new VhostraStore(root)
+  const runtime = new DockerRuntimeController(store.layout, () => store.getState())
+  try {
+    const initial = await store.getState()
+    await store.saveSettings({ ...initial.settings, selectedWebServer: 'nginx' })
+    await runtime.generate(await store.getState())
+    assert.ok((await readdir(store.layout.configuration.generated)).includes('nginx-vhosts.conf'))
+    const nginxState = await store.getState()
+    await store.saveSettings({ ...nginxState.settings, selectedWebServer: 'openlitespeed' })
+    await mkdir(path.dirname(runtime.composeFile), { recursive: true })
+    await mkdir(runtime.runtimeRoot, { recursive: true })
+    await writeFile(runtime.composeFile, 'existing compose project')
+    await writeFile(path.join(runtime.runtimeRoot, 'healthy-state.json'), '{}')
+    runtime.httpsWarning = false
+    runtime.set({ state: 'stopped', services: [], message: 'stopped' })
+    let refreshed = 0; let restarted = 0
+    runtime.refresh = async () => { refreshed++; return runtime.current() }
+    runtime.restart = async () => { restarted++; throw new Error('Stopped settings changes must not start services.') }
+    await runtime.applyConfiguration()
+    assert.equal(refreshed, 1)
+    assert.equal(restarted, 0)
+    assert.equal(runtime.current().state, 'stopped')
+    assert.deepEqual((await readdir(store.layout.configuration.generated)).filter(name => name.endsWith('-vhosts.conf')), ['openlitespeed-vhosts.conf'])
+  } finally { runtime.dispose(); await rm(root, { recursive: true, force: true }) }
+})
 test('LiteSpeed directory import resolves only explicit regular files and listener domains', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-lstree-'))
   try {

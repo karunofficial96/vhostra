@@ -136,16 +136,70 @@ cp /etc/vhostra/openlitespeed/localhost.conf /usr/local/lsws/conf/vhosts/Example
 sed -Ei '/^rewrite[[:space:]]*\{/,/^\}/ s/^[[:space:]]*enable[[:space:]]+0[[:space:]]*$/  enable 1\n  autoLoadHtaccess 1/' /usr/local/lsws/conf/vhosts/Example/vhconf.conf
 
 if [ "${VHOSTRA_HTTPS:-false}" = true ]; then
-  mkdir -p /etc/vhostra/certificates/public /etc/vhostra/certificates/private
+  cert_root=/etc/vhostra/certificates
+  mkdir -p "$cert_root/public" "$cert_root/private" "$cert_root/versions"
   chmod 0700 /etc/vhostra/certificates/private
   names="${VHOSTRA_TLS_NAMES:?}"
-  saved="$(cat /etc/vhostra/certificates/public/names.txt 2>/dev/null || true)"
-  if [ "$saved" != "$names" ] || ! openssl x509 -checkend 86400 -noout -in /etc/vhostra/certificates/public/localhost.pem >/dev/null 2>&1; then
+  ca_key="$cert_root/private/ca.key"
+  ca_cert="$cert_root/public/ca.pem"
+  if [ ! -e "$ca_key" ] && [ ! -e "$ca_cert" ]; then
     umask 077
-    openssl req -x509 -nodes -days 365 -newkey rsa:2048 -subj /CN=localhost -addext "subjectAltName=$names" -keyout /etc/vhostra/certificates/private/localhost.key.new -out /etc/vhostra/certificates/public/localhost.pem.new
-    mv /etc/vhostra/certificates/private/localhost.key.new /etc/vhostra/certificates/private/localhost.key
-    mv /etc/vhostra/certificates/public/localhost.pem.new /etc/vhostra/certificates/public/localhost.pem
-    printf '%s' "$names" > /etc/vhostra/certificates/public/names.txt
+    openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Vhostra Local Development CA" \
+      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+      -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+      -keyout "$ca_key.new" -out "$ca_cert.new"
+    mv "$ca_key.new" "$ca_key"
+    mv "$ca_cert.new" "$ca_cert"
+    chmod 0600 "$ca_key"
+    umask 022
+  fi
+  # A missing or invalid half of the authority is a hard failure: silently
+  # creating another CA would invalidate device trust without user consent.
+  test -s "$ca_key" && test -s "$ca_cert" || { echo 'Vhostra certificate authority is incomplete; manual recovery is required.' >&2; exit 66; }
+  openssl x509 -in "$ca_cert" -checkend 86400 -noout >/dev/null 2>&1 || { echo 'Vhostra certificate authority has expired or is invalid; explicit CA rotation is required.' >&2; exit 66; }
+  verify_tls_pair() {
+    key="$1"; certificate="$2"
+    openssl pkey -in "$key" -pubout > "$key.pub" 2>/dev/null &&
+      openssl x509 -in "$certificate" -pubkey -noout > "$certificate.pub" 2>/dev/null &&
+      cmp -s "$key.pub" "$certificate.pub"
+  }
+  saved="$(cat "$cert_root/public/names.txt" 2>/dev/null || true)"
+  current="$cert_root/current"
+  if [ "$saved" != "$names" ] || [ -e "$cert_root/renew-now" ] || [ ! -s "$current/server.pem" ] || ! openssl x509 -checkend 2592000 -noout -in "$current/server.pem" >/dev/null 2>&1 || ! openssl verify -CAfile "$ca_cert" "$current/server.pem" >/dev/null 2>&1 || ! verify_tls_pair "$current/server.key" "$current/server.pem"; then
+    umask 077
+    stage="$cert_root/versions/.new-$$"
+    if mkdir "$stage" && openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -addext "subjectAltName=$names" \
+      -keyout "$stage/server.key" -out "$stage/server.csr"; then
+      cat > "$stage/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=$names
+EOF
+    fi
+    if [ -s "$stage/server.csr" ] && openssl x509 -req -in "$stage/server.csr" -CA "$ca_cert" -CAkey "$ca_key" \
+      -CAserial "$cert_root/private/ca.srl" -CAcreateserial \
+      -days 90 -sha256 -extfile "$stage/server.ext" -out "$stage/server.pem" \
+      && openssl verify -CAfile "$ca_cert" "$stage/server.pem" >/dev/null \
+      && openssl x509 -checkend 2592000 -noout -in "$stage/server.pem" >/dev/null \
+      && verify_tls_pair "$stage/server.key" "$stage/server.pem"; then
+      version="$(date +%s)-$$"
+      if mv "$stage" "$cert_root/versions/$version" && ln -s "versions/$version" "$cert_root/current.new-$$" && mv -Tf "$cert_root/current.new-$$" "$current"; then
+        ln -sfn ../current/server.pem "$cert_root/public/localhost.pem"
+        ln -sfn ../current/server.key "$cert_root/private/localhost.key"
+        printf '%s' "$names" > "$cert_root/public/names.txt.new"
+        mv -f "$cert_root/public/names.txt.new" "$cert_root/public/names.txt"
+        rm -f "$cert_root/renew-now" "$cert_root/current/server.csr" "$cert_root/current/server.ext" "$cert_root/current/server.key.pub" "$cert_root/current/server.pem.pub"
+      fi
+    else
+      rm -rf "$stage"
+      if [ -s "$current/server.pem" ] && openssl x509 -checkend 1 -noout -in "$current/server.pem" >/dev/null 2>&1 && openssl verify -CAfile "$ca_cert" "$current/server.pem" >/dev/null 2>&1 && verify_tls_pair "$current/server.key" "$current/server.pem"; then
+        echo 'Vhostra certificate renewal failed; retaining the previous verified certificate for retry.' >&2
+      else
+        echo 'Vhostra certificate renewal failed and no valid previous certificate is available.' >&2
+        exit 67
+      fi
+    fi
     umask 022
   fi
 fi
@@ -155,11 +209,11 @@ if [ "${VHOSTRA_HTTPS:-false}" = true ] && [ "${VHOSTRA_WEB_SERVER:-openlitespee
 listener VhostraTLS {
   address *:8443
   secure 1
-  keyFile /etc/vhostra/certificates/private/localhost.key
-  certFile /etc/vhostra/certificates/public/localhost.pem
+  keyFile /etc/vhostra/certificates/current/server.key
+  certFile /etc/vhostra/certificates/current/server.pem
   map Example *
 TLS
-  cat /etc/vhostra/openlitespeed/vhostra-maps.conf >> /usr/local/lsws/conf/httpd_config.conf
+  cat /etc/vhostra/openlitespeed/vhostra-tls-maps.conf >> /usr/local/lsws/conf/httpd_config.conf
   printf '}\n' >> /usr/local/lsws/conf/httpd_config.conf
 fi
 

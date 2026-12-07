@@ -5,8 +5,8 @@ import net from 'node:net'
 import https from 'node:https'
 const listen = (server, port) => new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve) })
 const close = server => new Promise(resolve => server.close(resolve))
-const tlsProbe = port => new Promise((resolve, reject) => {
-  https.get({ host: '127.0.0.1', port, path: '/vhostra-health.php', headers: { Host: 'localhost' }, rejectUnauthorized: false }, response => {
+const tlsProbe = (port, hostname) => new Promise((resolve, reject) => {
+  https.get({ host: '127.0.0.1', port, path: '/article/tls-probe', headers: { Host: hostname }, rejectUnauthorized: false }, response => {
     let body = ''; response.on('data', chunk => { body += chunk }); response.on('end', () => resolve({ status: response.statusCode, body }));
   }).on('error', reject);
 })
@@ -16,7 +16,7 @@ const fetchHost = (url, options) => new Promise((resolve, reject) => {
     response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, text: async () => body }));
   }); request.on('error', reject);
 })
-import { mkdtemp, rm, writeFile, chmod, readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, chmod, readFile, readlink, readdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -61,6 +61,14 @@ try {
     assert.notEqual(preview.status, 'Invalid', JSON.stringify(preview))
     await store.importNative(preview)
   }
+  // The server acceptance test probes HTTPS on each selected server. Make that
+  // intent explicit in the imported Site records so an HTTP-only fixture does
+  // not accidentally pass through OpenLiteSpeed's default vhost mapping.
+  for (const site of (await store.getState()).sites.filter(site => !site.builtIn)) {
+    const host = (await store.getState()).virtualHosts.find(item => item.id === site.vhostId)
+    const url = new URL(site.url); url.protocol = 'https:'
+    await store.updateSite({ id: site.id, name: site.name, documentRoot: site.documentRoot, url: url.toString(), aliases: host?.aliases })
+  }
   const canonicalBefore = JSON.stringify((await store.getState()).virtualHosts)
 
   const requiredOwner = net.createServer(socket => socket.destroy())
@@ -82,10 +90,21 @@ try {
       await close(httpsOwner)
       await runtime.restart()
       await runtime.createDatabase({ name: 'server_probe', charset: 'utf8mb4', username: 'server_probe_user', password: 'server-probe-test-password' })
+      const certificateRoot = store.layout.certificates.directory
+      const currentCertificate = path.join(certificateRoot, 'current')
+      const previousVersion = await readlink(currentCertificate)
+      const previousPem = await readFile(path.join(certificateRoot, previousVersion, 'server.pem'), 'utf8')
+      await writeFile(path.join(certificateRoot, 'renew-now'), '')
+      await runtime.restart()
+      assert.notEqual(await readlink(currentCertificate), previousVersion, 'renewal must atomically switch the current certificate symlink')
+      assert.notEqual(await readFile(path.join(currentCertificate, 'server.pem'), 'utf8'), previousPem, 'renewal must activate a new certificate')
+      assert.equal(await readFile(path.join(certificateRoot, previousVersion, 'server.pem'), 'utf8'), previousPem, 'renewal must retain the prior certificate version')
+      console.log('Local certificate renewal atomically switched to a verified version and retained the prior certificate.')
     } else await runtime.restart()
-    const tls = await tlsProbe(settings.ports.https)
+    const tlsHostname = { openlitespeed: 'ols-import.test', apache: 'permalink.test', nginx: 'nginx-import.test' }[server]
+    const tls = await tlsProbe(settings.ports.https, tlsHostname)
     assert.equal(tls.status, 200)
-    assert.match(tls.body, new RegExp(`vhostra-${server === 'openlitespeed' ? 'lsphp' : 'php-fpm'}:8\\.3`))
+    assert.match(tls.body, /permalink:\/article\/tls-probe:php:8\.3/)
     assert.doesNotMatch(runtime.current().message, /HTTPS is unavailable/)
     const response = await fetchHost('http://127.0.0.1:29180/article/example?probe=1', { headers: { Host: 'permalink.test' } })
     const html = await response.text()
@@ -95,7 +114,7 @@ try {
     }
     assert.equal(response.status, 200, `${server}: ${html}`)
     assert.match(html, /permalink:.*php:8\.3/)
-    const processName = server === 'openlitespeed' ? 'openlitespeed' : server === 'apache' ? 'apache2' : 'nginx'
+    const processName = server === 'openlitespeed' ? 'openlitespeed' : server === 'apache' ? 'httpd' : 'nginx'
     execFileSync('docker', ['exec', `${scope}-runtime-1`, 'pgrep', '-x', processName])
     assert.equal(JSON.stringify((await store.getState()).virtualHosts), canonicalBefore)
     const generated = await readdir(store.layout.configuration.generated)
@@ -121,8 +140,8 @@ try {
   execFileSync(process.execPath, ['scripts/vhostra.mjs', 'cwebp', 'enable'], { env: cliEnvironment })
   assert.equal((await store.getState()).settings.php.cwebpEnabled, true)
   assert.equal((await runtime.getCwebpStatus()).installed, true)
-  assert.equal(execFileSync('docker', ['exec', `${scope}-runtime-1`, 'sh', '-c', 'find /var/lib/apt/lists -maxdepth 1 -type f -print'], { encoding: 'utf8' }).trim(), '', 'Tool install must not retain apt indexes')
-  console.log('cwebp CLI disable/enable, real binary state, persisted selection and apt-index cleanup passed.')
+  assert.equal(execFileSync('docker', ['exec', `${scope}-runtime-1`, 'sh', '-c', "find /var/cache/dnf -type f \\( -name '*.rpm' -o -name '*.solv' -o -name '*.solvx' -o -name '*.sqlite' -o -name 'repomd.xml' -o -name 'modules.yaml*' \\) -print 2>/dev/null"], { encoding: 'utf8' }).trim(), '', 'Tool install must not retain DNF metadata or packages')
+  console.log('cwebp CLI disable/enable, real binary state, persisted selection and DNF-cache cleanup passed.')
   for (const id of ['redis', 'memcached']) {
     execFileSync(process.execPath, ['scripts/vhostra.mjs', 'service', id, 'enable'], { env: cliEnvironment })
     await runtime.refresh()
