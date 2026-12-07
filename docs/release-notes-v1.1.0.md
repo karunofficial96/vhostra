@@ -31,5 +31,5 @@ Vhostra 1.1.0 adds locally trusted HTTPS, certificate renewal, and a site-scoped
 - The existing x86-64-v3 CPU requirement remains. Machines below that requirement must keep using their existing runtime; migration preflight refuses unsupported CPUs before replacement.
 - Windows trust changes use the current-user Trusted Root store and keep Windows' native confirmation visible after Vhostra's own consent prompt. The Windows trust installation/removal flow still needs an interactive desktop check; it is not claimed as verified by headless CI.
 - macOS packages remain ad hoc signed and are not Apple Developer ID signed or notarized. Gatekeeper may block them; do not disable macOS security protections.
-- Native GitHub Actions package verification is in progress. No physical launch on Windows or Linux is claimed.
+- Native GitHub Actions packaging and architecture verification passed for Windows, macOS, and Linux x64/ARM64, including full-matrix checksum generation and verification. The Ubuntu x64 runner also passed the required x86-64-v3 CPU feature check. No physical launch on Windows or Linux is claimed.
 - Vhostra does not include Node.js or a Tailwind build toolchain in its runtime image. Laravel/Tailwind asset compilation requires a separate development toolchain.
