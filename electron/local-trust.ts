@@ -39,8 +39,12 @@ async function command(file: string, args: string[]) {
 async function strictCommand(file: string, args: string[]) {
   try { return await exec(file, args, { timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }) }
   catch (error) {
-    const result = error as NodeJS.ErrnoException & { code?: number }
-    if (typeof result.code === 'number') throw new Error(`Native certificate trust command failed (exit code ${result.code}).`)
+    const result = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string }
+    if (typeof result.code === 'number') {
+      const detail = `${result.stderr ?? ''}\n${result.stdout ?? ''}`.split(/\r?\n/).map(line => line.trim()).find(Boolean)
+        ?.replace(/(?:[a-z]:\\|\/)[^\s'"`]+/gi, '<path>').slice(0, 180)
+      throw new Error(`Native certificate trust command failed (exit code ${result.code})${detail ? `: ${detail}` : '.'}`)
+    }
     throw error
   }
 }
