@@ -46,13 +46,14 @@ async function strictCommand(file: string, args: string[]) {
 }
 
 function windowsTrustCommand(action: 'install' | 'remove', caPath: string, fingerprint: string) {
-  // Use the current-user certificate API directly. certutil -addstore can wait
-  // for an interactive confirmation on headless/non-interactive processes.
-  // PowerShell's encoded command keeps file paths out of nested shell quoting.
+  // Use Windows' certificate provider. certutil -addstore can wait for
+  // interactive input in a desktop process. Encoded PowerShell keeps file
+  // paths out of nested shell quoting and -Confirm:$false relies on Vhostra's
+  // explicit consent dialog as the single confirmation step.
   const pathLiteral = `'${caPath.replaceAll("'", "''")}'`
   const command = action === 'install'
-    ? `$ErrorActionPreference='Stop'; $match=[regex]::Match([System.IO.File]::ReadAllText(${pathLiteral}), '-----BEGIN CERTIFICATE-----\\s*(?<body>[A-Za-z0-9+/=\\s]+)-----END CERTIFICATE-----'); if (!$match.Success) { throw 'Vhostra CA certificate PEM is invalid.' }; $certificate=[System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String(($match.Groups['body'].Value -replace '\\s',''))); if ($certificate.Thumbprint -ne '${fingerprint}') { throw 'Vhostra CA fingerprint changed before trust installation.' }; $store=[System.Security.Cryptography.X509Certificates.X509Store]::new([System.Security.Cryptography.X509Certificates.StoreName]::Root,[System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser); $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); try { $store.Add($certificate) } finally { $store.Close() }`
-    : `$ErrorActionPreference='Stop'; $store=[System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser'); $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); try { foreach ($certificate in @($store.Certificates | Where-Object { $_.Thumbprint -eq '${fingerprint}' })) { $store.Remove($certificate) } } finally { $store.Close() }`
+    ? `$ErrorActionPreference='Stop'; Import-Certificate -FilePath ${pathLiteral} -CertStoreLocation 'Cert:\\CurrentUser\\Root' -Confirm:$false -ErrorAction Stop | Out-Null`
+    : `$ErrorActionPreference='Stop'; $certificatePath='Cert:\\CurrentUser\\Root\\${fingerprint}'; if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath -Force -ErrorAction Stop }`
   return ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
 }
 
@@ -146,7 +147,17 @@ export async function changeLocalTrust(caPath: string, action: 'install' | 'remo
     if (action === 'install') await strictCommand('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
     else await strictCommand('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
   } else if (platform === 'win32') {
-    await strictCommand('powershell.exe', windowsTrustCommand(action, caPath, thumbprint))
+    let importPath = caPath
+    let temporaryDirectory: string | undefined
+    if (action === 'install') {
+      temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'vhostra-ca-import-'))
+      importPath = path.join(temporaryDirectory, 'vhostra-ca.cer')
+    }
+    try {
+      if (temporaryDirectory) await fs.writeFile(importPath, ca.raw, { mode: 0o600 })
+      await strictCommand('powershell.exe', windowsTrustCommand(action, importPath, thumbprint))
+    }
+    finally { if (temporaryDirectory) await fs.rm(temporaryDirectory, { recursive: true, force: true }) }
   } else if (platform === 'linux') {
     // pkexec obtains authorization through the desktop's configured polkit
     // agent. The certificate path and action are fixed arguments; no shell runs.
