@@ -46,14 +46,16 @@ export async function localTrustStatus(caPath: string, platform = process.platfo
   try {
     const server = new X509Certificate(await fs.readFile(serverPath!))
     certificateExpiresAt = server.validTo
-    certificateValid = server.ca === false && server.checkHost('localhost') !== undefined && new Date(server.validTo).getTime() > Date.now()
+    certificateValid = server.ca === false && server.checkHost('localhost') !== undefined &&
+      new Date(server.validFrom).getTime() <= Date.now() && new Date(server.validTo).getTime() > Date.now() &&
+      new Date(ca.validTo).getTime() > Date.now() && server.issuer === ca.subject && server.verify(ca.publicKey)
   } catch { /* TLS leaf may not exist until the runtime first starts with HTTPS enabled. */ }
   try {
     let output = ''
     if (platform === 'darwin') output = await command('/usr/bin/security', ['find-certificate', '-a', '-Z', path.join(os.homedir(), 'Library/Keychains/login.keychain-db')])
     else if (platform === 'win32') output = await command('certutil.exe', ['-user', '-store', 'Root', ca.fingerprint])
     else if (platform === 'linux') output = await command('trust', ['list', '--filter=ca-anchors'])
-    else return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, store: platform, message: 'Certificate trust is not supported on this operating system.' }
+    else return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform, message: 'Certificate trust is not supported on this operating system.' }
     const normalized = output.replaceAll(':', '').toUpperCase()
     const trusted = normalized.includes(fingerprint)
     return { available: true, trusted, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform === 'darwin' ? 'Current user login keychain' : platform === 'win32' ? 'Current user Trusted Root Certification Authorities' : 'Operating system trust store', message: trusted ? 'Vhostra local CA is trusted on this device.' : 'Vhostra local CA is not trusted on this device.' }

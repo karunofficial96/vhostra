@@ -43,26 +43,46 @@ before an atomic active-certificate switch. Failed renewal retains the prior
 certificate. The Site panel exposes certificate status, renewal, and explicit
 native device trust actions on macOS, Windows and Linux.
 
-Development verification passed for HTTPS, PHP, permalink routing and manual
-renewal in isolated containers for all three web servers. The native trust
-store mutation and post-mutation status check still require platform acceptance
-on macOS, Windows and Linux. Browsers with independent certificate stores may
-need a separate browser-specific trust step. Root CA rotation, optional HTTP to
-HTTPS redirection, and the WP-CLI site terminal are not implemented yet. Do not
-interpret this development work as completion of those features or as a
-release-ready SSL workflow. Never bypass certificate validation or remove
+Development verification passed for HTTPS, PHP, permalink routing, manual
+renewal, and optional HTTP-to-HTTPS redirects in isolated containers for all
+three web servers. Redirects use each Site's canonical hostname and configured
+HTTPS port, preserve paths and queries, and are only generated for a Site with
+HTTPS enabled and a valid certificate. The native trust-store mutation and
+post-mutation status check still require platform acceptance on macOS, Windows
+and Linux. Browsers with independent certificate stores may need a separate
+browser-specific trust step. Safe root CA rotation is not implemented; an
+expired CA causes Vhostra to stop and require manual recovery rather than
+silently replacing a trusted root. Do not interpret this as a release-ready
+cross-platform trust workflow. Never bypass certificate validation or remove
 operating-system protections to make a local certificate appear trusted.
 
 ## Framework tooling status
 
-The runtime includes selectable PHP CLI packages along with the PHP web
-handlers, and supports custom document roots and the configured front-controller
-rewrite behavior for non-WordPress Sites. Composer and WP-CLI are not currently
-installed in the runtime, and Vhostra does not provide a per-Site terminal.
-Laravel applications can be served from an existing project root, but creating
-or managing a Laravel dependency tree from within Vhostra is not yet supported.
-Do not run a host Composer installation against a container-only PHP runtime
-without checking platform and extension compatibility first.
+The runtime includes selectable PHP CLI packages, Composer 2.11.3 and WP-CLI
+3.0.1. Composer is pinned to the official SHA-256 published for its PHAR;
+WP-CLI is verified against its release signature and pinned maintainer-key
+fingerprint. `wp`, `composer` and PHP use the Site's selected PHP version.
+The Site command line runs only after explicit user submission in a short-lived,
+resource-limited container mounted to that Site's document root and running as
+its non-root file owner. WordPress detection checks local core files only. The
+runner can reach the configured MariaDB network and normal network egress for
+explicit Composer or WP-CLI commands; Vhostra does not run package or Site
+commands automatically. Commands can modify the selected Site, so keep a
+separate backup before destructive work. The runner does not mount other Site
+roots. Windows file-owner mapping and the full command workflow still need
+native platform acceptance testing.
+
+Laravel Sites can use an existing project root, selected PHP CLI, Composer,
+database connection, configured rewrites and local HTTPS. When Vhostra finds
+the Laravel `artisan`, `vendor/autoload.php` and `public/index.php` markers, it
+mounts the project root and serves its `public/` directory while keeping the
+command line at the project root. A command runner is not a persistent
+interactive PTY: each submitted command gets a new temporary container.
+Application-specific HTTPS proxy handling, framework-specific deployment
+tasks and unverified PHP extension requirements remain the Site owner's
+responsibility. Vhostra does not bundle Node/npm; Tailwind or Vite asset
+compilation must use a separate Node installation, and Vhostra can serve the
+resulting static build output.
 
 Repository package versions need deliberate review when updating the pinned
 AlmaLinux, MariaDB or Redis builds.

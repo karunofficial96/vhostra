@@ -30,6 +30,8 @@ export interface VhostraDesktopApi {
   newSitePlan(): Promise<{ id: string; logs: { access: string; error: string } }>
   repairSite(id: string): Promise<HostsMappingResult>
   siteDetails(id: string, includeNative?: boolean): Promise<{ host: VhostraState['virtualHosts'][number]; native: string; nativePath: string; logs: { access: string; error: string } }>
+  siteWordPressDetected(id: string): Promise<boolean>
+  runSiteCommand(id: string, command: string): Promise<{ exitCode: number; output: string }>
   exportSiteConfiguration(siteId: string, server: WebServer): Promise<{ path: string; requiresReview: boolean } | null>
   runtimeStatuses(): Promise<RuntimeStatusRow[]>
   getOnboarding(): Promise<{ preferences: OnboardingPreferences; phpVersions: VhostraSettings['selectedPhpVersion'][] }>
@@ -45,6 +47,7 @@ export interface VhostraDesktopApi {
   updateSite(input: SiteUpdate): Promise<{ state: VhostraState; mapping?: HostsMappingResult }>
   removeSite(id: string): Promise<VhostraState & { mappingNotice?: string }>
   setVirtualHostRewrite(id: string, enabled: boolean): Promise<VhostraState>
+  setVirtualHostHttpsRedirect(id: string, enabled: boolean): Promise<VhostraState>
   chooseDocumentRoot(): Promise<string | null>
   chooseConfigurationLocation(): Promise<string | null>
   migrateConfigurationLocation(directory: string): Promise<{ root: string; message: string }>

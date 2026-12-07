@@ -30,3 +30,21 @@ test('local certificate trust refuses a leaf certificate even with the Vhostra C
     await assert.rejects(changeLocalTrust(leaf, 'install', 'unsupported'), /not a Vhostra CA/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('certificate status validates the leaf SAN, validity period, issuer and CA signature', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-local-trust-chain-'))
+  const ca = path.join(root, 'ca.pem'), key = path.join(root, 'ca.key')
+  const leafKey = path.join(root, 'leaf.key'), csr = path.join(root, 'leaf.csr'), leaf = path.join(root, 'leaf.pem')
+  const ext = path.join(root, 'leaf.ext')
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', key, '-out', ca], { stdio: 'ignore' })
+    execFileSync('openssl', ['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1', '-keyout', leafKey, '-out', csr], { stdio: 'ignore' })
+    await writeFile(ext, 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+    execFileSync('openssl', ['x509', '-req', '-in', csr, '-CA', ca, '-CAkey', key, '-CAcreateserial', '-days', '90', '-sha256', '-extfile', ext, '-out', leaf], { stdio: 'ignore' })
+    const valid = await localTrustStatus(ca, 'unsupported', leaf)
+    assert.equal(valid.certificateValid, true)
+    await execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0', '-keyout', path.join(root, 'other.key'), '-out', path.join(root, 'other.pem')], { stdio: 'ignore' })
+    const mismatched = await localTrustStatus(path.join(root, 'other.pem'), 'unsupported', leaf)
+    assert.equal(mismatched.certificateValid, false)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

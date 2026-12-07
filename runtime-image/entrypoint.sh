@@ -64,7 +64,7 @@ OPCACHE_ENABLED=1
 PHP_INI="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.ini"
 sed -i '/; Vhostra PHP policy begin/,/; Vhostra PHP policy end/d' "$PHP_INI"
 {
-  printf '\n; Vhostra PHP policy begin\nexpose_php=Off\nopcache.enable=%s\nopcache.memory_consumption=64\nupload_max_filesize=64M\npost_max_size=65M\n' "$OPCACHE_ENABLED"
+  printf '\n; Vhostra PHP policy begin\nexpose_php=Off\nopcache.enable=%s\nopcache.memory_consumption=64\nupload_max_filesize=64M\npost_max_size=65M\nmysqli.default_socket=/run/mysqld/mysqld.sock\npdo_mysql.default_socket=/run/mysqld/mysqld.sock\n' "$OPCACHE_ENABLED"
   cat /etc/vhostra/php/vhostra.ini
   printf '; Vhostra PHP policy end\n'
 } >> "$PHP_INI"
@@ -105,6 +105,16 @@ for extension in $(printf '%s' "$extensions" | tr ',' '\n' | sort -u); do
   elif [ -n "$fpm_source" ]; then
     mv "$fpm_source" "$fpm_source.disabled"
   fi
+done
+
+# Remi's package scan file is loaded after php.ini and sets opcache.enable=1.
+# Keep the persisted Vhostra preference authoritative in both PHP SAPIs.
+for ini_dir in "/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.d" "/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.d"; do
+  for ini_file in "$ini_dir"/*opcache*.ini; do
+    [ -f "$ini_file" ] || continue
+    sed -Ei "s/^[[:space:]]*opcache\.enable[[:space:]]*=.*/opcache.enable=${OPCACHE_ENABLED}/" "$ini_file"
+    sed -Ei "s/^[[:space:]]*opcache\.enable_cli[[:space:]]*=.*/opcache.enable_cli=${OPCACHE_ENABLED}/" "$ini_file"
+  done
 done
 
 FPM_INI="/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.ini"

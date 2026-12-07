@@ -39,6 +39,7 @@ test('canonical native import preserves source, indexes, aliases through generat
       assert.equal((await store.getState()).virtualHosts.find(h => h.id === host.id).source.raw, apache)
       const native = await readFile(path.join(store.layout.configuration.generated, `${server}-vhosts.conf`), 'utf8')
       assert.ok(native.startsWith(generatedMarker)); assert.match(native, /home.php/); assert.match(native, /www.imported.test/)
+      if (server === 'apache') { assert.match(native, /AllowOverride FileInfo Options=Indexes,MultiViews/); assert.doesNotMatch(native, /AllowOverride All|ExecCGI/) }
     }
     assert.equal(await readFile(source, 'utf8'), apache)
     await assert.rejects(store.importNative(preview), /already belongs/)
@@ -52,8 +53,13 @@ test('TLS listeners map only Sites with HTTPS enabled for Apache, Nginx, and Ope
   const store = new VhostraStore(root)
   const runtime = new DockerRuntimeController(store.layout, () => store.getState())
   try {
+    const initial = await store.getState()
+    await store.saveSettings({ ...initial.settings, ports: { ...initial.settings.ports, https: 4443 } })
     await store.addSite({ name: 'HTTP only', documentRoot: path.join(root, 'http-site'), url: 'http://http-only.test' })
     await store.addSite({ name: 'HTTPS enabled', documentRoot: path.join(root, 'https-site'), url: 'https://https-only.test' })
+    const beforeRedirect = await store.getState()
+    const secureHost = beforeRedirect.virtualHosts.find(host => host.hostname === 'https-only.test')
+    await store.setVirtualHostHttpsRedirect(secureHost.id, true)
     const state = await store.getState()
     runtime.httpsWarning = false
     for (const server of ['apache', 'nginx', 'openlitespeed']) {
@@ -68,9 +74,21 @@ test('TLS listeners map only Sites with HTTPS enabled for Apache, Nginx, and Ope
         const hosts = [...config.matchAll(server === 'nginx' ? /server \{[\s\S]*?\n\}/g : /<VirtualHost[\s\S]*?<\/VirtualHost>/g)].map(match => match[0])
         const httpHost = hosts.find(block => block.includes('http-only.test'))
         const httpsHost = hosts.find(block => block.includes('https-only.test') && (server === 'nginx' ? /listen 8443 ssl/.test(block) : /<VirtualHost \*:8443>/.test(block)))
+        const redirectHost = hosts.find(block => block.includes('https-only.test') && (server === 'nginx' || /<VirtualHost \*:8088>/.test(block)))
         assert.ok(httpHost); assert.ok(httpsHost)
+        assert.ok(redirectHost)
         assert.doesNotMatch(httpHost, server === 'nginx' ? /listen 8443 ssl/ : /<VirtualHost \*:8443>/)
         assert.match(httpsHost, server === 'nginx' ? /listen 8443 ssl/ : /<VirtualHost \*:8443>/)
+        assert.match(redirectHost, server === 'nginx' ? /return 301 https:\/\/https-only\.test:4443\$request_uri/ : /RewriteRule \^ https:\/\/https-only\.test:4443%\{REQUEST_URI\} \[R=301,L,NE\]/)
+        assert.doesNotMatch(hosts.find(block => block.includes('http-only.test')), /301 https?:\/\//)
+      }
+      if (server === 'openlitespeed') {
+        const secure = await readFile(path.join(store.layout.runtime.openLiteSpeed, 'sites', `${secureHost.id}.conf`), 'utf8')
+        assert.match(secure, /RewriteCond %\{SERVER_PORT\} 8088/)
+        assert.match(secure, /RewriteRule \^\(\.\*\)\$ https:\/\/https-only\.test:4443\/\$1 \[R=301,L\]/)
+        const plainHost = state.virtualHosts.find(host => host.hostname === 'http-only.test')
+        const plain = await readFile(path.join(store.layout.runtime.openLiteSpeed, 'sites', `${plainHost.id}.conf`), 'utf8')
+        assert.doesNotMatch(plain, /301 https:\/\//)
       }
     }
   } finally { runtime.dispose(); await rm(root, { recursive: true, force: true }) }

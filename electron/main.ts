@@ -44,6 +44,7 @@ import { checkManualUpdate, detectLinuxInstallFormat, type UpdateResult } from '
 import { authorizeMacCliLink, ensureOwnedCliLink, removeOwnedCliLink, installAppImageCli, removeAppImageCli } from './cli-integration.js';
 import { changeInstalledWindowsPath, WindowsPathSetupError } from './windows-path.js';
 import { changeLocalTrust, localTrustStatus } from './local-trust.js';
+import { isWordPressRoot } from './site-command.js';
 
 if (!app.isPackaged && process.env.NODE_ENV === "development" && process.env.VHOSTRA_DEV_PROFILE) {
     if (!path.isAbsolute(process.env.VHOSTRA_DEV_PROFILE)) throw new Error("VHOSTRA_DEV_PROFILE must be an absolute local test directory.");
@@ -426,9 +427,9 @@ function registerIpc() {
     };
     const migrationMutations = new Set([
         "cancel-backup-preview", "export-full-backup", "compare-backup-database", "repair-site", "finish-onboarding", "reset-app", "edit-hosts", "restore-backup", "setup-onboarding", "save-onboarding", "apply-native-import", "save-settings", "add-site", "update-site", "remove-site", "sync-all-hosts", "sync-hosts",
-        "set-vhost-rewrite", "import-configuration", "start-services", "stop-services", "restart-services",
+        "set-vhost-rewrite", "set-vhost-https-redirect", "import-configuration", "start-services", "stop-services", "restart-services",
         "reload-web-server", "set-optional-service", "control-managed-service", "manage-php-extension",
-        "configure-cwebp", "create-database", "update-database-access", "import-database", "export-database", "export-production-database", "export-site-configuration", "repair-database", "delete-database", "quit-application",
+        "configure-cwebp", "create-database", "update-database-access", "import-database", "export-database", "export-production-database", "export-site-configuration", "repair-database", "delete-database", "run-site-command", "quit-application",
     ]);
     const handle = (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => ipcMain.handle(channel, async (event, ...args) => {
         const mutating = migrationMutations.has(channel.replace("vhostra:", ""));
@@ -694,6 +695,19 @@ function registerIpc() {
             }
         },
     );
+    handle("vhostra:set-vhost-https-redirect", async (_event, id: string, enabled: boolean) => {
+        const before = await store.getState();
+        const previous = before.virtualHosts.find(host => host.id === id);
+        if (!previous) throw new Error("Site configuration not found.");
+        if (enabled && ! (await localCertificateStatus()).certificateValid) throw new Error("A valid, unexpired Vhostra HTTPS certificate is required before enabling HTTP redirection.");
+        const result = await store.setVirtualHostHttpsRedirect(id, enabled);
+        try { await services.applyConfiguration(); return desktopState(result); }
+        catch (error) {
+            await store.setVirtualHostHttpsRedirect(id, previous.https.redirectHttpToHttps === true).catch(() => undefined);
+            await services.applyConfiguration().catch(reportServiceFailure);
+            throw error;
+        }
+    });
     handle("vhostra:choose-document-root", async (event) => {
         const result = await openFileDialog(
             { properties: ["openDirectory", "createDirectory"] },
@@ -866,6 +880,14 @@ function registerIpc() {
         }
         return { host: { ...host, source: host.source ? { ...host.source, raw: undefined } : undefined }, native, nativePath: file, logs: { access: path.join(store.layout.logs, "sites", host.id, "access.log"), error: path.join(store.layout.logs, "sites", host.id, "error.log") } };
     });
+    handle('vhostra:site-wordpress-detected', async (_event, id: string) => {
+        if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) return false;
+        const state = await store.getState();
+        const site = state.sites.find(item => item.id === id);
+        if (!site || site.builtIn) return false;
+        return isWordPressRoot(await fs.realpath(site.documentRoot).catch(() => site.documentRoot));
+    });
+    handle('vhostra:run-site-command', async (_event, id: string, command: string) => services.runSiteCommand(id, command));
     handle("vhostra:export-site-configuration", async (_event, id: string, server: WebServer) => {
         if (!['apache', 'nginx', 'openlitespeed'].includes(server)) throw new Error('Choose a supported export server.');
         const state = await store.getState();

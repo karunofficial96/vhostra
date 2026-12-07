@@ -9,6 +9,7 @@ import { VhostraStore } from '../dist-electron/store.js'
 import { DockerRuntimeController } from '../dist-electron/runtime.js'
 const profile = await mkdtemp(path.join(os.tmpdir(), 'vhostra-persistent-'))
 const project = await mkdtemp(path.join(os.tmpdir(), 'vhostra-wp-localhost-'))
+const laravelProject = await mkdtemp(path.join(os.tmpdir(), 'vhostra-laravel-localhost-'))
 const scope = `vhostra-persistent-${process.pid}`
 const store = new VhostraStore(profile, path.resolve('dist-welcome'))
 let runtime = new DockerRuntimeController(store.layout, () => store.getState(), undefined, scope)
@@ -17,8 +18,18 @@ const unrelated = () => docker(['ps', '-a', '--format', '{{.ID}} {{.Names}} {{.S
 const original = unrelated()
 const cli = (...args) => execFileSync(process.execPath, ['scripts/vhostra.mjs', ...args], { env: { ...process.env, VHOSTRA_USER_DATA: profile, VHOSTRA_RUNTIME_PROJECT: scope }, encoding: 'utf8', timeout: 180000 })
 const sql = statement => runtime.databaseCompose(['exec', '-T', 'mariadb', 'mariadb', '-uroot', '-N', '-e', statement])
-const request = (resource = '/probe.php') => new Promise((resolve, reject) => {
-  http.get({ host: '127.0.0.1', port: 32180, path: resource, headers: { Host: 'wordpress.test:32180' }, timeout: 15000 }, response => {
+const waitForMariaDbStatus = async wanted => {
+  const expected = new RegExp(`MariaDB:.*Status: ${wanted}`)
+  let output = ''
+  for (let attempt = 0; attempt < 120; attempt++) {
+    output = cli('status', 'mariadb')
+    if (expected.test(output)) return output
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  assert.match(output, expected)
+}
+const request = (resource = '/probe.php', hostname = 'wordpress.test') => new Promise((resolve, reject) => {
+  http.get({ host: '127.0.0.1', port: 32180, path: resource, headers: { Host: `${hostname}:32180` }, timeout: 15000 }, response => {
     let text = ''; response.on('data', chunk => { text += chunk }); response.on('end', () => resolve({ status: response.statusCode, text }));
   }).on('error', reject)
 })
@@ -31,7 +42,7 @@ try {
   const { settings } = await store.getState()
   settings.selectedPhpVersion = '8.4'; settings.selectedWebServer = 'nginx'
   settings.ports = { http: 32180, https: 32443, phpMyAdmin: 32181, mariadb: 32306, redis: 32379, memcached: 32211 }
-  settings.php.extensions = ['apcu', 'intl']; settings.php.opcacheEnabled = false
+  settings.php.extensions = ['apcu', 'intl', 'mbstring', 'xml', 'zip']; settings.php.opcacheEnabled = false
   settings.optionalServices = { redis: true, memcached: true }
   await store.saveSettings(settings)
   await chmod(project, 0o755)
@@ -62,8 +73,13 @@ try {
   $cache=new Memcached(); $cache->addServer('localhost',${settings.ports.memcached}); $cache->set('fixture','ok'); echo 'memcached:' . $cache->get('fixture');`)
   await runtime.controlManagedService('mariadb', 'start')
   assert.equal((await runtime.listManagedServices()).find(row => row.id === 'mariadb').state, 'running')
-  assert.equal((await runtime.listManagedServices()).find(row => row.id === 'web').state, 'stopped')
+  assert.equal((await runtime.listManagedServices()).find(row => row.id === 'web').state, 'not-created')
   await runtime.start()
+  assert.equal(await runtime.compose(['exec', '-T', 'runtime', '/bin/sh', '-c', `printf '%s' '<?php echo "safe-php-stdin";' | /usr/bin/php84 -q /dev/stdin`]), 'safe-php-stdin')
+  assert.match(await runtime.compose(['exec', '-T', 'runtime', '/usr/bin/php84', '-r', 'echo ini_get("mysqli.default_socket");']), /\/run\/mysqld\/mysqld\.sock/)
+  const runtimeDirectory = path.join(profile, 'Vhostra', 'runtime')
+  const directInput = execFileSync('docker', ['compose', '--project-name', scope, '--project-directory', runtimeDirectory, '--env-file', path.join(runtimeDirectory, '.env'), '--file', path.join(runtimeDirectory, 'compose.yml'), 'exec', '-T', 'runtime', '/usr/bin/php84', '-q', '/dev/stdin'], { input: '<?php echo "direct-php-stdin";', encoding: 'utf8', timeout: 30000 })
+  assert.equal(directInput, 'direct-php-stdin')
   await runtime.createDatabase({ name: 'wp_fixture', charset: 'utf8mb4', username: 'wp_fixture_user', password: 'isolated-fixture-password' })
   // Force localhost-only authentication: no network-host grant substitutions.
   await sql("CREATE ROLE fixture_reader; GRANT SELECT ON wp_fixture.* TO fixture_reader; GRANT fixture_reader TO 'wp_fixture_user'@'localhost'; SET DEFAULT ROLE fixture_reader FOR 'wp_fixture_user'@'localhost';")
@@ -81,6 +97,44 @@ try {
   const invalid = path.join(profile, 'bad.sql'); await writeFile(invalid, 'THIS IS NOT VALID SQL;')
   await assert.rejects(runtime.importDatabase('wp_fixture', invalid), /ERROR|syntax/i); await runtime.refresh()
   const identity = await sql("SELECT user,host,is_role FROM mysql.user WHERE user IN ('wp_fixture_user','fixture_reader'); SHOW GRANTS FOR 'wp_fixture_user'@'localhost'; SHOW GRANTS FOR fixture_reader; SELECT value FROM wp_fixture.identity_probe;")
+  const siteId = (await store.getState()).sites.find(site => site.name === 'Imported WordPress').id
+  const command = async (text, expected) => {
+    const result = await runtime.runSiteCommand(siteId, text)
+    assert.equal(result.exitCode, 0, `${text}: ${result.output}`)
+    if (expected) assert.match(result.output, expected)
+    return result.output
+  }
+  await command('wp --info', /WP-CLI version:\s*3\.0\.1/)
+  await command('wp core version', /6\.8\.3/)
+  await command('wp core is-installed')
+  await command('wp plugin list --format=json', /akismet|hello-dolly|\[\]/)
+  await command('wp theme list --format=json', /twentytwenty|\[\]/)
+  await command('wp option get siteurl', /http:\/\/wordpress\.test:32180/)
+  await command('composer --version', /Composer version 2\.11\.3/)
+  await command('php --version', /PHP 8\.4/)
+  await command('pwd && test -f wp-config.php && test ! -e /var/www/vhostra', /\/workspace/)
+  await chmod(laravelProject, 0o755)
+  await store.addSite({ name: 'Laravel Fixture', url: 'http://laravel.test:32180/', documentRoot: laravelProject })
+  await runtime.applyConfiguration()
+  const laravelSiteId = (await store.getState()).sites.find(site => site.name === 'Laravel Fixture').id
+  const laravel = await runtime.runSiteCommand(laravelSiteId, 'composer create-project laravel/laravel . --no-interaction --prefer-dist --no-progress')
+  assert.equal(laravel.exitCode, 0, laravel.output)
+  assert.match(laravel.output, /Project created successfully|Installing laravel\/laravel/)
+  let laravelEnv = await readFile(path.join(laravelProject, '.env'), 'utf8')
+  laravelEnv = laravelEnv.replace(/^APP_URL=.*/m, 'APP_URL=http://laravel.test:32180')
+  for (const [key, value] of Object.entries({ DB_CONNECTION: 'mysql', DB_HOST: 'localhost', DB_PORT: '3306', DB_DATABASE: 'laravel_fixture', DB_USERNAME: 'laravel_fixture_user', DB_PASSWORD: 'isolated-laravel-password' })) {
+    laravelEnv = laravelEnv.replace(new RegExp(`^#?\\s*${key}=.*$`, 'm'), `${key}=${value}`)
+  }
+  await writeFile(path.join(laravelProject, '.env'), laravelEnv)
+  await runtime.createDatabase({ name: 'laravel_fixture', charset: 'utf8mb4', username: 'laravel_fixture_user', password: 'isolated-laravel-password' })
+  await writeFile(path.join(laravelProject, 'routes', 'web.php'), `<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('/fixture-route', fn () => response('Laravel runtime OK'));\n`)
+  const laravelMigrate = await runtime.runSiteCommand(laravelSiteId, 'php artisan config:clear && php artisan migrate --force')
+  assert.equal(laravelMigrate.exitCode, 0, laravelMigrate.output)
+  const laravelSite = (await store.getState()).sites.find(site => site.id === laravelSiteId)
+  await store.updateSite({ ...laravelSite })
+  assert.equal((await store.getState()).sites.find(site => site.id === laravelSiteId).framework, 'laravel')
+  assert.equal((await store.getState()).virtualHosts.find(host => host.id === laravelSite.vhostId).runtimeDocumentRoot, `/var/www/vhostra/${laravelSite.vhostId}/public`)
+  await runtime.applyConfiguration()
   const containerId = docker(['inspect', `${scope}-mariadb`, '--format', '{{.Id}}'])
   const dbConfig = await readFile(path.join(store.layout.runtime.mariaDb, 'vhostra.cnf'), 'utf8')
   const definitions = JSON.stringify((await store.getState()).virtualHosts)
@@ -88,6 +142,8 @@ try {
     const response = await request(); assert.equal(response.status, 200, response.text)
     for (const token of ['localhost:mysqli:preserved', '127.0.0.1:mysqli:preserved', 'localhost:3306:mysqli:preserved', 'localhost:pdo:preserved', '127.0.0.1:pdo:preserved', 'redis:1', 'memcached:ok']) assert.ok(response.text.includes(token), `${label}: ${token}: ${response.text}`)
     const wordpress = await request('/'); assert.equal(wordpress.status, 200, wordpress.text.slice(0,500)); assert.match(wordpress.text, /Vhostra Localhost Import/); assert.doesNotMatch(wordpress.text, /Error establishing a database connection/)
+    const laravelResponse = await request('/fixture-route', 'laravel.test'); assert.equal(laravelResponse.status, 200, laravelResponse.text); assert.equal(laravelResponse.text, 'Laravel runtime OK')
+    assert.match(await sql('SHOW TABLES FROM laravel_fixture'), /migrations/)
     assert.equal(await sql("SELECT user,host,is_role FROM mysql.user WHERE user IN ('wp_fixture_user','fixture_reader'); SHOW GRANTS FOR 'wp_fixture_user'@'localhost'; SHOW GRANTS FOR fixture_reader; SELECT value FROM wp_fixture.identity_probe;"), identity)
     assert.equal(docker(['inspect', `${scope}-mariadb`, '--format', '{{.Id}}']), containerId)
     assert.equal(await readFile(path.join(store.layout.runtime.mariaDb, 'vhostra.cnf'), 'utf8'), dbConfig)
@@ -101,11 +157,11 @@ try {
   for (const [label, server, php] of [['PHP switch','nginx','8.5'], ['server switch','apache','8.5'], ['combined switch','openlitespeed','8.4']]) {
     const state = await store.getState(); await store.saveSettings({ ...state.settings, selectedWebServer: server, selectedPhpVersion: php }); await runtime.applyConfiguration(); await verify(label)
   }
-  for (const action of ['stop','start','restart']) { cli(action,'mariadb'); assert.match(cli('status','mariadb'), new RegExp(`MariaDB: ${action === 'stop' ? 'Stopped' : 'Running'}`)) }
-  for (const action of ['stop','start','restart']) { cli(action); if (action === 'stop') assert.equal(await runtime.allServicesStopped(), true); else assert.match(cli('status'), /mariadb/) }
+  for (const action of ['stop','start','restart']) { cli(action,'mariadb'); await waitForMariaDbStatus(action === 'stop' ? 'Stopped' : 'Running') }
+  for (const action of ['stop','start','restart']) { cli(action); if (action === 'stop') assert.equal(await runtime.allServicesStopped(), true); else assert.match(cli('status'), /MariaDB/) }
   assert.equal(await sql('SELECT value FROM wp_fixture.identity_probe'), 'preserved\n')
   await runtime.resetRuntime(true); await runtime.pauseBackgroundWork(); runtime.dispose(); await store.resetConfiguration(true)
-  assert.equal((await store.getState()).sites.length,2)
+  assert.equal((await store.getState()).sites.length,3)
   runtime=new DockerRuntimeController(store.layout,()=>store.getState(),undefined,scope); subscribe()
   assert.equal((await runtime.listManagedServices()).find(row=>row.id==='mariadb').state,'running')
   assert.equal(await sql('SELECT value FROM wp_fixture.identity_probe'), 'preserved\n')
@@ -119,7 +175,7 @@ try {
   succeeded=true
 } finally {
   await runtime.resetRuntime(false).catch(error=>console.error('Scoped fixture cleanup:',error.message)); runtime.dispose()
-  if (succeeded) { await rm(profile,{recursive:true,force:true}); await rm(project,{recursive:true,force:true}) }
-  else console.error(`Retained failure fixture: ${profile}; external root: ${project}`)
+  if (succeeded) { await rm(profile,{recursive:true,force:true}); await rm(project,{recursive:true,force:true}); await rm(laravelProject,{recursive:true,force:true}) }
+  else console.error(`Retained failure fixture: ${profile}; WordPress root: ${project}; Laravel root: ${laravelProject}`)
   assert.deepEqual(unrelated(),original)
 }

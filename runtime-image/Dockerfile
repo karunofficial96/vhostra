@@ -27,6 +27,25 @@ RUN microdnf install -y dnf dnf-plugins-core curl ca-certificates gnupg2 rpm \
  && dnf clean all \
  && rm -rf /var/cache/dnf/* /var/cache/libdnf5/* /var/tmp/*
 
+# Pin the latest verified stable framework tools. WP-CLI's release phar is
+# checked with its published maintainer signature and pinned signing key;
+# Composer's release phar is checked against the official published SHA-256.
+RUN set -eu; \
+    install -d -m 0755 /usr/local/share/vhostra /usr/local/bin; \
+    mkdir -m 0700 /tmp/wp-cli-gnupg; \
+    export GNUPGHOME=/tmp/wp-cli-gnupg; \
+    curl -fsSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/wp-cli.pgp -o /tmp/wp-cli.pgp; \
+    test "$(gpg --show-keys --with-colons /tmp/wp-cli.pgp | awk -F: '$1 == "fpr" { print $10; exit }')" = 63AF7AA15067C05616FDDD88A3A2E8F226F0BC06; \
+    gpg --batch --import /tmp/wp-cli.pgp; \
+    curl -fsSL https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar -o /tmp/wp-cli.phar; \
+    curl -fsSL https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar.asc -o /tmp/wp-cli.phar.asc; \
+    gpg --batch --verify /tmp/wp-cli.phar.asc /tmp/wp-cli.phar; \
+    install -m 0644 /tmp/wp-cli.phar /usr/local/share/vhostra/wp-cli.phar; \
+    curl -fsSL https://getcomposer.org/download/2.11.3/composer.phar -o /tmp/composer.phar; \
+    echo '04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec  /tmp/composer.phar' | sha256sum -c -; \
+    install -m 0644 /tmp/composer.phar /usr/local/share/vhostra/composer.phar; \
+    rm -rf /tmp/wp-cli-gnupg /tmp/wp-cli.pgp /tmp/wp-cli.phar /tmp/wp-cli.phar.asc /tmp/composer.phar
+
 # Generated builds select one matching LiteSpeed PHP and Remi FPM version.
 ARG LSPHP_VERSION
 ARG LSPHP_EXTENSIONS=""
@@ -42,19 +61,20 @@ RUN test -n "$LSPHP_VERSION" && case "$LSPHP_VERSION" in 81|82|83|84|85) ;; *) e
  && extension_packages='' \
  && for extension in $(printf '%s' "$LSPHP_EXTENSIONS" | tr ',' ' '); do \
       case "$extension" in '' ) ;; *[!a-z0-9-]* ) echo "Invalid Vhostra PHP extension: $extension" >&2; exit 66 ;; \
-        *) case "$extension" in apcu|imagick|imap|memcached|msgpack|redis) lsphp_package="lsphp${LSPHP_VERSION}-pecl-${extension}"; fpm_package="${FPM_PREFIX}-pecl-${extension}" ;; *) lsphp_package="lsphp${LSPHP_VERSION}-${extension}"; fpm_package="${FPM_PREFIX}-${extension}" ;; esac; \
+        *) case "$extension" in zip) lsphp_package="lsphp${LSPHP_VERSION}-zip"; fpm_package="${FPM_PREFIX}-pecl-zip" ;; apcu|imagick|imap|memcached|msgpack|redis) lsphp_package="lsphp${LSPHP_VERSION}-pecl-${extension}"; fpm_package="${FPM_PREFIX}-pecl-${extension}" ;; *) lsphp_package="lsphp${LSPHP_VERSION}-${extension}"; fpm_package="${FPM_PREFIX}-${extension}" ;; esac; \
            if [ "$extension" = redis ]; then fpm_package="${FPM_PREFIX}-pecl-redis6"; fi; \
-           dnf repoquery --available --qf '%{name}' "$lsphp_package" >/dev/null && dnf repoquery --available --qf '%{name}' "$fpm_package" >/dev/null || { echo "Selected extension ${extension} unavailable for both SAPIs" >&2; exit 65; }; \
+           [ -n "$(dnf repoquery --available --qf '%{name}' "$lsphp_package" 2>/dev/null | head -n 1)" ] && [ -n "$(dnf repoquery --available --qf '%{name}' "$fpm_package" 2>/dev/null | head -n 1)" ] || { echo "Selected extension ${extension} unavailable for both SAPIs" >&2; exit 65; }; \
            extension_packages="$extension_packages $lsphp_package $fpm_package" ;; esac; \
     done \
  && opcache_packages='' \
- && if dnf repoquery --available --qf '%{name}' "lsphp${LSPHP_VERSION}-opcache" >/dev/null 2>&1; then opcache_packages="lsphp${LSPHP_VERSION}-opcache"; fi \
- && if dnf repoquery --available --qf '%{name}' "${FPM_PREFIX}-opcache" >/dev/null 2>&1; then opcache_packages="$opcache_packages ${FPM_PREFIX}-opcache"; fi \
+ && if [ -n "$(dnf repoquery --available --qf '%{name}' "lsphp${LSPHP_VERSION}-opcache" 2>/dev/null | head -n 1)" ]; then opcache_packages="lsphp${LSPHP_VERSION}-opcache"; fi \
+ && if [ -n "$(dnf repoquery --available --qf '%{name}' "${FPM_PREFIX}-opcache" 2>/dev/null | head -n 1)" ]; then opcache_packages="$opcache_packages ${FPM_PREFIX}-opcache"; fi \
  && cwebp_package='' \
- && if [ "$VHOSTRA_CWEBP" = true ]; then dnf repoquery --available --qf '%{name}' libwebp-tools >/dev/null || exit 67; cwebp_package='libwebp-tools'; fi \
+ && if [ "$VHOSTRA_CWEBP" = true ]; then [ -n "$(dnf repoquery --available --qf '%{name}' libwebp-tools 2>/dev/null | head -n 1)" ] || exit 67; cwebp_package='libwebp-tools'; fi \
  && dnf install -y --setopt=install_weak_deps=False $extension_packages $opcache_packages $cwebp_package \
  && test -x "/usr/local/lsws/lsphp${LSPHP_VERSION}/bin/lsphp" \
  && test -x "/opt/remi/php${LSPHP_VERSION}/root/usr/sbin/php-fpm" \
+ && test -x "/opt/remi/php${LSPHP_VERSION}/root/usr/bin/php" \
  && lsphp_catalog="$(dnf repoquery --available --qf '%{name}' "lsphp${LSPHP_VERSION}-*" | sed "s/^lsphp${LSPHP_VERSION}-//;s/^pecl-//" | grep -E '^[a-z0-9][a-z0-9-]*$' | sort -u)" \
  && fpm_catalog="$(dnf repoquery --available --qf '%{name}' "${FPM_PREFIX}-*" | sed "s/^${FPM_PREFIX}-//;s/^pecl-//;s/^redis6$/redis/" | grep -E '^[a-z0-9][a-z0-9-]*$' | sort -u)" \
  && printf '%s\n' "$lsphp_catalog" > /usr/local/share/vhostra-lsphp-catalog \
@@ -77,6 +97,13 @@ RUN chmod 0755 /usr/local/bin/vhostra-entrypoint \
  && cp /usr/local/lsws/conf/httpd_config.conf /usr/local/lsws/conf/httpd_config.vhostra-base.conf \
  && rm -rf /usr/local/lsws/Example/html \
  && ln -s /var/www/html /usr/local/lsws/Example/html
+
+COPY site-cli.sh /usr/local/bin/vhostra-site-cli
+RUN chmod 0755 /usr/local/bin/vhostra-site-cli \
+ && printf '#!/bin/sh\nset -eu\nexec "/opt/remi/php${VHOSTRA_LSPHP_VERSION:?}/root/usr/bin/php" /usr/local/share/vhostra/wp-cli.phar "$@"\n' > /usr/local/bin/wp \
+ && printf '#!/bin/sh\nset -eu\nexec "/opt/remi/php${VHOSTRA_LSPHP_VERSION:?}/root/usr/bin/php" /usr/local/share/vhostra/composer.phar "$@"\n' > /usr/local/bin/composer \
+ && printf '#!/bin/sh\nset -eu\nexec "/opt/remi/php${VHOSTRA_LSPHP_VERSION:?}/root/usr/bin/php" "$@"\n' > /usr/local/bin/php \
+ && chmod 0755 /usr/local/bin/wp /usr/local/bin/composer /usr/local/bin/php
 
 COPY php-backend.sh /usr/local/bin/vhostra-php-backend
 RUN chmod 0755 /usr/local/bin/vhostra-php-backend

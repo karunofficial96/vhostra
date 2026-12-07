@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { checkDocker, dockerMessage as prerequisiteMessage, resolveDockerExecutable, type DockerCheck } from './docker-prerequisite.js';
 import type { AppState, PhpVersion, StoreLayout, WebServer } from "./store.js";
+import { siteCommandOwner, validateSiteCommand } from './site-command.js';
 
 export type RuntimeState =
     | "unavailable"
@@ -165,6 +166,59 @@ export class DockerRuntimeController {
         ]);
         const expected = openLiteSpeedSiteConfig(host.builtIn ? { ...host, indexFiles: ['index.html'] } : host, runtimeDocumentRoot(host));
         return legacyOlsRouteMatches(main, config, expected, host, target);
+    }
+
+    /** Runs one explicitly submitted shell command in a disposable, non-root
+     * container with exactly one Site mounted. It joins only this Vhostra
+     * runtime network and its private MariaDB network; it never uses the
+     * long-running runtime container, which has every Site mounted. */
+    async runSiteCommand(siteId: string, input: unknown) {
+        const command = validateSiteCommand(input);
+        if (!/^[a-f0-9-]{36}$/i.test(siteId)) throw new Error('Choose a valid Site before opening its command line.');
+        const state = await this.getState();
+        const site = state.sites.find(item => item.id === siteId);
+        if (!site || site.builtIn) throw new Error('The selected Site does not have an isolated document root.');
+        const root = await fs.realpath(site.documentRoot);
+        const owner = await siteCommandOwner(root);
+        if (owner.uid === 0) throw new Error('The Site is owned by root. Vhostra will not run its command line as root.');
+        if (!existsSync(this.composeFile)) throw new Error('Start Vhostra Services before using the Site command line.');
+        const prerequisite = await this.checkPrerequisite();
+        if (prerequisite.state !== 'ready') throw new Error(prerequisiteMessage(prerequisite));
+
+        const compose = await fs.readFile(this.composeFile, 'utf8');
+        const image = compose.match(/^\s{4}image:\s*["']?(vhostra-runtime:build-[a-f0-9]{24})["']?\s*$/m)?.[1];
+        if (!image) throw new Error('The active Vhostra runtime image could not be identified safely.');
+        const inspected = JSON.parse(await this.docker(['image', 'inspect', image])) as Array<{ Config?: { Labels?: Record<string, string> } }>;
+        if (inspected[0]?.Config?.Labels?.['com.vhostra.managed'] !== 'true' || inspected[0]?.Config?.Labels?.['com.vhostra.purpose'] !== 'runtime-image')
+            throw new Error('The selected Docker image is not a verified Vhostra runtime image.');
+
+        const name = `vhostra-cli-${randomBytes(8).toString('hex')}`;
+        const php = state.settings.selectedPhpVersion.replace('.', '');
+        const run = await this.docker([
+            'run', '--detach', '--rm', '--name', name,
+            '--network', `${this.scope}-network`,
+            '--mount', `type=bind,source=${root},target=/workspace`,
+            '--workdir', '/workspace', '--user', `${owner.uid}:${owner.gid}`,
+            '--env', `VHOSTRA_LSPHP_VERSION=${php}`,
+            '--env', 'HOME=/tmp/home',
+            '--label', managedLabel, '--label', 'com.vhostra.purpose=site-cli',
+            '--cpus', '2', '--memory', '1g', '--pids-limit', '128',
+            '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL',
+            '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,size=96m',
+            '--entrypoint', '/usr/local/bin/vhostra-site-cli', image, '/bin/sh', '-c', 'while :; do sleep 60; done',
+        ]);
+        if (!run.trim()) throw new Error('The isolated Site command container could not start.');
+        try {
+            await this.docker(['network', 'connect', this.databaseNetwork, name]);
+            const result = await executeCapture(this.dockerCommand(), [
+                'exec', '-i', '--env', `PHP_INI_SCAN_DIR=/etc/opt/remi/php${php}/php.d:/tmp/vhostra-php.d`,
+                '--user', `${owner.uid}:${owner.gid}`, '--workdir', '/workspace', name,
+                '/bin/bash', '-lc', command,
+            ], 10 * 60_000, 96 * 1024);
+            return { exitCode: result.exitCode, output: redactProgress([result.stdout, result.stderr].filter(Boolean).join('\n').trim()) };
+        } finally {
+            await this.docker(['rm', '-f', name]).catch(() => undefined);
+        }
     }
 
     async resourceUsage() {
@@ -1466,7 +1520,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
 `;
         const selectedPhp = state.settings.selectedWebServer === 'openlitespeed'
             ? `/usr/local/lsws/lsphp${php}/bin/lsphp`
-            : `/usr/bin/php${state.settings.selectedPhpVersion}`;
+            : `/usr/bin/php${php}`;
         const output = await executePrivateInput(this.dockerCommand(), this.composeArguments(['exec','-T','runtime', selectedPhp, '-q', '/dev/stdin']), script);
         let result: { ok?: boolean; error?: string; code?: number | string; message?: string; identity?: string };
         try { result = JSON.parse(output.trim()); } catch { throw new Error('PHP could not complete the database access check. Check that mysqli and PDO MySQL are enabled.'); }
@@ -1690,11 +1744,11 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             ? '# Requires review: unsupported imported source directives are preserved in Vhostra metadata and are not applied here.\n'
             : '';
         if (server === 'apache') {
-            const config = apacheConfig(mounts);
-            const secure = host.https.enabled ? config.slice(config.indexOf('<VirtualHost')).replaceAll('<VirtualHost *:8088>', '<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https') : '';
+            const config = apacheConfig(mounts, false, 443, true);
+            const secure = host.https.enabled ? apacheConfig(mounts.filter(({ host: item }) => item.https.enabled), true, 443, true) : '';
             return generatedMarker + warning + config + secure;
         }
-        if (server === 'nginx') return generatedMarker + warning + nginxConfig(mounts, host.https.enabled);
+        if (server === 'nginx') return generatedMarker + warning + nginxConfig(mounts, host.https.enabled, 443, true);
         const files = this.exportOpenLiteSpeedFiles(host);
         return `${generatedMarker}${warning}# httpd_config.conf\n${files.main}\n# vhosts/${host.id}/vhconf.conf\n${files.vhost}`;
     }
@@ -1708,7 +1762,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         const tlsMapping = openLiteSpeedConfig(mounts.filter(({ host }) => host.https.enabled)).split('\n').filter(Boolean).map(line => `  ${line}`).join('\n');
         const tls = host.https.enabled ? `listener VhostraTLS {\n  address *:8443\n  secure 1\n  keyFile /etc/vhostra/certificates/current/server.key\n  certFile /etc/vhostra/certificates/current/server.pem\n${tlsMapping}\n}\n` : '';
         const main = `${generatedMarker}# Add these listener and virtualHost blocks to the OpenLiteSpeed server configuration.\n${http}${tls}${openLiteSpeedVirtualHosts(mounts).replace(`/usr/local/lsws/conf/vhostra-sites/${host.id}.conf`, `$SERVER_ROOT/conf/vhosts/${host.id}/vhconf.conf`)}`;
-        return { main, vhost: generatedMarker + openLiteSpeedSiteConfig(host, container) };
+        return { main, vhost: generatedMarker + openLiteSpeedSiteConfig(host, container, true, 443) };
     }
     async repairDatabase(name: string) {
         const database = sqlIdentifier(name, "database name");
@@ -2151,6 +2205,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
             state.settings.selectedWebServer,
             state.settings.selectedPhpVersion,
             mounts,
+            state.settings.ports.https,
         );
         await fs.cp(
             existsSync(fileURLToPath(new URL("../runtime-image/", import.meta.url)))
@@ -2281,12 +2336,13 @@ foreach (['localhost', '127.0.0.1'] as $host) {
             host: AppState["virtualHosts"][number];
             container: string;
         }>,
+        httpsPort: number,
     ) {
         const generated = this.layout.configuration.generated;
         await fs.mkdir(generated, { recursive: true });
         const local = mounts.find(({ host }) => host.builtIn === "localhost");
         if (local) await fs.writeFile(path.join(this.layout.runtime.openLiteSpeed, "localhost.conf"),
-            generatedMarker + openLiteSpeedSiteConfig({ ...local.host, indexFiles: ["index.html"] }, local.container), { mode: 0o600 });
+            generatedMarker + openLiteSpeedSiteConfig({ ...local.host, indexFiles: ["index.html"] }, local.container, !this.httpsWarning, httpsPort), { mode: 0o600 });
         {
             // Always generate the PHP backend's host routing, regardless of frontend.
             const managedMounts = mounts.filter(
@@ -2320,15 +2376,15 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                             "sites",
                             `${host.id}.conf`,
                         ),
-                        generatedMarker + openLiteSpeedSiteConfig(host, container),
+                        generatedMarker + openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort),
                         { mode: 0o600 },
                     ),
                 ),
             ]);
         }
         if (server === "apache") {
-            let config = apacheConfig(mounts);
-            if (!this.httpsWarning) config += apacheConfig(mounts.filter(({ host }) => host.https.enabled), true);
+            let config = apacheConfig(mounts, false, httpsPort, !this.httpsWarning);
+            if (!this.httpsWarning) config += apacheConfig(mounts.filter(({ host }) => host.https.enabled), true, httpsPort, true);
             await Promise.all([
                 fs.writeFile(
                     path.join(this.layout.runtime.apache, "vhostra.conf"),
@@ -2342,7 +2398,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 ),
             ]);
         } else if (server === "nginx") {
-            const config = nginxConfig(mounts, !this.httpsWarning);
+            const config = nginxConfig(mounts, !this.httpsWarning, httpsPort, true);
             await Promise.all([
                 fs.writeFile(
                     path.join(this.layout.runtime.nginx, "default.conf"),
@@ -2393,13 +2449,13 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                             "sites",
                             `${host.id}.conf`,
                         ),
-                        generatedMarker + openLiteSpeedSiteConfig(host, container),
+                        generatedMarker + openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort),
                         { mode: 0o600 },
                     ),
                 ),
                 fs.writeFile(
                     path.join(generated, "openlitespeed-vhosts.conf"),
-                    generatedMarker + `${main}\n${virtualHosts}\n${managedMounts.map(({ host, container }) => `# ${host.hostname} (${host.id})\n${openLiteSpeedSiteConfig(host, container)}`).join("\n")}`,
+                    generatedMarker + `${main}\n${virtualHosts}\n${managedMounts.map(({ host, container }) => `# ${host.hostname} (${host.id})\n${openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort)}`).join("\n")}`,
                     { mode: 0o600 },
                 ),
             ]);
@@ -3302,6 +3358,20 @@ const execute = (command: string, args: string[], allowFailure = false, output?:
                   );
         });
     });
+
+const executeCapture = (command: string, args: string[], timeoutMs: number, maxBytes: number) =>
+    new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let timedOut = false;
+        const timeout = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, timeoutMs);
+        const force = setTimeout(() => { if (timedOut) child.kill('SIGKILL'); }, timeoutMs + 3000);
+        timeout.unref(); force.unref();
+        let stdout = ''; let stderr = '';
+        child.stdout.on('data', chunk => { stdout = (stdout + String(chunk)).slice(-maxBytes); });
+        child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-maxBytes); });
+        child.once('error', error => { clearTimeout(timeout); clearTimeout(force); reject(error); });
+        child.once('close', code => { clearTimeout(timeout); clearTimeout(force); resolve({ exitCode: timedOut ? 124 : code ?? 1, stdout, stderr }); });
+    });
 function buildFailureSummary(output: string): string {
     const lines = output.split(/\r?\n/).map(line => line.replace(/^(?:#\d+\s+\d+(?:\.\d+)?\s+|\s*=>\s*)/, '').trim()).filter(Boolean);
     const diagnostic = lines.find(line => /(?:E:\s|Err:\s|Unable to locate package|has no installation candidate|unmet dependencies|Vhostra build error:|GPG error:|Could not resolve|Temporary failure resolving)/i.test(line));
@@ -3521,9 +3591,11 @@ function apacheConfig(
         container: string;
     }>,
     secure = false,
+    httpsPort = 443,
+    httpsAvailable = true,
 ) {
     const port = secure ? 8443 : 8088;
-    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:${port}>\n  ${secure ? `SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https\n  ` : ''}ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
+    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:${port}>\n  ${secure ? `SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https\n  ` : ''}${!secure && httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true ? `RewriteEngine On\n  RewriteRule ^ https://${host.hostname}${httpsPortSuffix(httpsPort)}%{REQUEST_URI} [R=301,L,NE]\n  ` : ''}ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo Options=Indexes,MultiViews"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
 }
 function nginxConfig(
     mounts: Array<{
@@ -3531,8 +3603,10 @@ function nginxConfig(
         container: string;
     }>,
     httpsEnabled: boolean,
+    httpsPort = 443,
+    httpsAvailable = true,
 ) {
-    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled && host.https.enabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/current/server.pem;\n  ssl_certificate_key /etc/vhostra/certificates/current/server.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
+    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled && host.https.enabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/current/server.pem;\n  ssl_certificate_key /etc/vhostra/certificates/current/server.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  ${httpsEnabled && httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true ? `if ($scheme = http) { return 301 https://${host.hostname}${httpsPortSuffix(httpsPort)}$request_uri; }` : ""}\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
 }
 function openLiteSpeedConfig(
     mounts: Array<{
@@ -3558,9 +3632,15 @@ function openLiteSpeedVirtualHosts(
 function openLiteSpeedSiteConfig(
     host: AppState["virtualHosts"][number],
     container: string,
+    httpsAvailable = true,
+    httpsPort = 443,
 ) {
-    return `phpIniOverride {\n  php_admin_flag log_errors on\n  php_admin_value error_log /var/log/vhostra/sites/${host.id}/error.log\n}\ndocRoot ${container}/\nerrorlog /var/log/vhostra/sites/${host.id}/error.log {\n  useServer 0\n  logLevel WARN\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\naccesslog /var/log/vhostra/sites/${host.id}/access.log {\n  useServer 0\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\nindex {\n  indexFiles ${(host.indexFiles ?? ["index.php", "index.html"]).join(",")}\n}\nrewrite {\n  enable ${host.rewriteEnabled === false ? "0" : "1"}\n  autoLoadHtaccess ${host.rewriteEnabled === false ? "0" : "1"}\n}\ncontext / {\n  allowBrowse 1\n  location $DOC_ROOT/\n  extraHeaders set X-Vhostra-Site ${host.id}\n}\naccessControl {\n  deny\n  allow *\n}\n`;
+    const redirect = httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true
+        ? `  RewriteCond %{SERVER_PORT} 8088\n  RewriteRule ^(.*)$ https://${host.hostname}${httpsPortSuffix(httpsPort)}/$1 [R=301,L]\n`
+        : '';
+    return `phpIniOverride {\n  php_admin_flag log_errors on\n  php_admin_value error_log /var/log/vhostra/sites/${host.id}/error.log\n}\ndocRoot ${container}/\nerrorlog /var/log/vhostra/sites/${host.id}/error.log {\n  useServer 0\n  logLevel WARN\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\naccesslog /var/log/vhostra/sites/${host.id}/access.log {\n  useServer 0\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\nindex {\n  indexFiles ${(host.indexFiles ?? ["index.php", "index.html"]).join(",")}\n}\nrewrite {\n  enable ${host.rewriteEnabled === false ? "0" : "1"}\n  autoLoadHtaccess ${host.rewriteEnabled === false ? "0" : "1"}\n${redirect}}\ncontext / {\n  allowBrowse 1\n  location $DOC_ROOT/\n  extraHeaders set X-Vhostra-Site ${host.id}\n}\naccessControl {\n  deny\n  allow *\n}\n`;
 }
+const httpsPortSuffix = (port: number) => port === 443 ? '' : `:${port}`;
 
 function singleRuntimeComposeYaml(
     state: AppState,
@@ -3691,7 +3771,7 @@ async function executePrivateInput(command: string, args: string[], input: strin
         child.stderr.resume(); child.stdin.on('error', () => {});
         const timer = setTimeout(() => child.kill('SIGTERM'), 30000);
         child.once('error', () => { clearTimeout(timer); reject(new Error('The PHP database access check could not start.')); });
-        child.once('close', code => { clearTimeout(timer); code === 0 ? resolve(output) : reject(new Error('The PHP database access check could not complete.')); });
+        child.once('close', code => { clearTimeout(timer); code === 0 ? resolve(output) : reject(new Error(`The PHP database access check could not complete (process exit code ${code ?? 'unknown'}).`)); });
         child.stdin.end(input);
     });
 }

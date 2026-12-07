@@ -114,6 +114,14 @@ try {
     }
     assert.equal(response.status, 200, `${server}: ${html}`)
     assert.match(html, /permalink:.*php:8\.3/)
+    const redirectHost = (await store.getState()).virtualHosts.find(host => host.hostname === tlsHostname)
+    await store.setVirtualHostHttpsRedirect(redirectHost.id, true)
+    await runtime.restart()
+    const redirect = await fetchHost('http://127.0.0.1:29180/article/redirect?probe=1', { headers: { Host: tlsHostname } })
+    assert.equal(redirect.status, 301, `${server} HTTP must redirect only after the HTTPS listener is healthy`)
+    assert.equal(redirect.headers.location, `https://${tlsHostname}:29443/article/redirect?probe=1`)
+    await store.setVirtualHostHttpsRedirect(redirectHost.id, false)
+    await runtime.restart()
     const processName = server === 'openlitespeed' ? 'openlitespeed' : server === 'apache' ? 'httpd' : 'nginx'
     execFileSync('docker', ['exec', `${scope}-runtime-1`, 'pgrep', '-x', processName])
     assert.equal(JSON.stringify((await store.getState()).virtualHosts), canonicalBefore)
