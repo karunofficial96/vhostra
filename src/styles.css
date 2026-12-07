@@ -60,6 +60,40 @@ h1, h2, h3, h4, h5, h6, summary, dt, button, nav, label, select, .ui-label { -we
 .help-copyable, .help-copyable * { -webkit-user-select: text; user-select: text; }
 .help-tab[aria-selected="true"] { background: var(--v-text); color: var(--v-bg); }
 .help-heading:focus { outline: none; }
+
+/* GitHub-like formatting for locally parsed update notes. */
+.release-notes { max-height: 420px; overflow: auto; overflow-wrap: anywhere; color: var(--v-text); background: var(--v-bg); }
+.release-notes > :first-child { margin-top: 0; }
+.release-notes > :last-child { margin-bottom: 0; }
+.release-notes h1, .release-notes h2, .release-notes h3, .release-notes h4, .release-notes h5, .release-notes h6 { color: var(--v-text); font-weight: 600; line-height: 1.3; margin: 1.25em 0 .55em; }
+.release-notes h1 { font-size: 1.65em; padding-bottom: .3em; border-bottom: 1px solid var(--v-border); }
+.release-notes h2 { font-size: 1.35em; padding-bottom: .25em; border-bottom: 1px solid var(--v-border); }
+.release-notes h3 { font-size: 1.15em; }
+.release-notes h4 { font-size: 1.05em; }
+.release-notes h5, .release-notes h6 { font-size: 1em; }
+.release-notes p, .release-notes ul, .release-notes ol, .release-notes blockquote, .release-notes pre, .release-notes-table-scroll { margin: 0 0 1em; }
+.release-notes ul, .release-notes ol { padding-left: 1.65em; }
+.release-notes ul { list-style: disc; }
+.release-notes ul ul { list-style: circle; margin: .35em 0 0; }
+.release-notes ul ul ul { list-style: square; }
+.release-notes ol { list-style: decimal; }
+.release-notes li + li { margin-top: .25em; }
+.release-notes li > p { margin: .25em 0; }
+.release-notes blockquote { border-left: 3px solid var(--v-border); color: var(--v-muted); padding: 0 .9em; }
+.release-notes blockquote > :last-child { margin-bottom: 0; }
+.release-notes code, .release-notes pre { font-family: "Roboto Mono", monospace; font-size: .9em; }
+.release-notes :not(pre) > code { background: var(--v-surface); border-radius: 4px; padding: .12em .35em; }
+.release-notes pre { background: var(--v-surface); border: 1px solid var(--v-border); border-radius: 6px; overflow: auto; padding: 12px; }
+.release-notes pre code { display: block; overflow-wrap: normal; white-space: pre; }
+.release-notes hr { border: 0; border-top: 1px solid var(--v-border); margin: 1.4em 0; }
+.release-notes-table-scroll { max-width: 100%; overflow-x: auto; }
+.release-notes table { border-collapse: collapse; min-width: 100%; width: max-content; }
+.release-notes th, .release-notes td { border: 1px solid var(--v-border); padding: .4em .65em; text-align: left; }
+.release-notes th { background: var(--v-surface); font-weight: 600; }
+.release-notes-link { background: none; border: 0; color: var(--v-link); display: inline; padding: 0; text-align: left; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.release-notes-link:hover { text-decoration-thickness: 2px; }
+.release-notes-link:focus-visible { border-radius: 2px; }
+
 @media (max-width: 720px) {
   .app-sidebar { width: 72px !important; }
   .app-sidebar img, .app-sidebar nav span, .app-sidebar > div:last-child span { display: none; }
