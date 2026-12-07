@@ -36,8 +36,8 @@ async function command(file: string, args: string[]) {
   }
 }
 
-async function strictCommand(file: string, args: string[]) {
-  try { return await exec(file, args, { timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }) }
+async function strictCommand(file: string, args: string[], options: { timeout?: number; windowsHide?: boolean } = {}) {
+  try { return await exec(file, args, { timeout: options.timeout ?? 15000, maxBuffer: 1024 * 1024, windowsHide: options.windowsHide ?? true }) }
   catch (error) {
     const result = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string }
     if (typeof result.code === 'number') {
@@ -47,18 +47,6 @@ async function strictCommand(file: string, args: string[]) {
     }
     throw error
   }
-}
-
-function windowsTrustCommand(action: 'install' | 'remove', caPath: string, fingerprint: string) {
-  // Use Windows' certificate provider. certutil -addstore can wait for
-  // interactive input in a desktop process. Encoded PowerShell keeps file
-  // paths out of nested shell quoting and -Confirm:$false relies on Vhostra's
-  // explicit consent dialog as the single confirmation step.
-  const pathLiteral = `'${caPath.replaceAll("'", "''")}'`
-  const command = action === 'install'
-    ? `$ErrorActionPreference='Stop'; Import-Certificate -FilePath ${pathLiteral} -CertStoreLocation 'Cert:\\CurrentUser\\Root' -Confirm:$false -ErrorAction Stop | Out-Null`
-    : `$ErrorActionPreference='Stop'; $certificatePath='Cert:\\CurrentUser\\Root\\${fingerprint}'; if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath -Force -ErrorAction Stop }`
-  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
 }
 
 function commandOutputHasFingerprint(output: string, fingerprint: string) {
@@ -151,17 +139,10 @@ export async function changeLocalTrust(caPath: string, action: 'install' | 'remo
     if (action === 'install') await strictCommand('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
     else await strictCommand('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
   } else if (platform === 'win32') {
-    let importPath = caPath
-    let temporaryDirectory: string | undefined
-    if (action === 'install') {
-      temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'vhostra-ca-import-'))
-      importPath = path.join(temporaryDirectory, 'vhostra-ca.cer')
-    }
-    try {
-      if (temporaryDirectory) await fs.writeFile(importPath, ca.raw, { mode: 0o600 })
-      await strictCommand('powershell.exe', windowsTrustCommand(action, importPath, thumbprint))
-    }
-    finally { if (temporaryDirectory) await fs.rm(temporaryDirectory, { recursive: true, force: true }) }
+    // Keep Windows' native root-certificate confirmation visible. Vhostra asks
+    // for consent first; certutil may request additional OS authorization.
+    if (action === 'install') await strictCommand('certutil.exe', ['-user', '-addstore', 'Root', caPath], { timeout: 120000, windowsHide: false })
+    else await strictCommand('certutil.exe', ['-user', '-delstore', 'Root', thumbprint])
   } else if (platform === 'linux') {
     // pkexec obtains authorization through the desktop's configured polkit
     // agent. The certificate path and action are fixed arguments; no shell runs.

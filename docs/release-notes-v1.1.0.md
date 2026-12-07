@@ -16,7 +16,7 @@ Vhostra 1.1.0 adds locally trusted HTTPS, certificate renewal, and a site-scoped
 
 ## Security and privacy
 
-- Host certificate trust requires explicit consent and targets only Vhostra's own CA. macOS current-user login-keychain install, trust status, and removal passed in an isolated test profile.
+- Host certificate trust requires explicit consent and targets only Vhostra's own CA. macOS current-user login-keychain install, trust status, and removal passed in an isolated test profile. Linux x64 native trust installation and exact-certificate removal passed with a temporary synthetic CA.
 - WP-CLI is signature-verified and Composer is checksum-verified during image creation. Site commands run as the verified Site owner, not root.
 - Package signature and HTTPS verification remain enabled. No telemetry, analytics, tracking, external crash reporting, or additional privacy-related data collection was introduced.
 
@@ -29,7 +29,7 @@ Vhostra 1.1.0 adds locally trusted HTTPS, certificate renewal, and a site-scoped
 ## Compatibility and limitations
 
 - The existing x86-64-v3 CPU requirement remains. Machines below that requirement must keep using their existing runtime; migration preflight refuses unsupported CPUs before replacement.
-- Windows and Linux native CA trust installation/removal have not yet received platform acceptance. Only macOS trust was verified in this cycle.
+- Windows trust changes use the current-user Trusted Root store and keep Windows' native confirmation visible after Vhostra's own consent prompt. The Windows trust installation/removal flow still needs an interactive desktop check; it is not claimed as verified by headless CI.
 - macOS packages remain ad hoc signed and are not Apple Developer ID signed or notarized. Gatekeeper may block them; do not disable macOS security protections.
-- The native GitHub Actions architecture/package verification run is pending. No physical launch on Windows or Linux is claimed.
+- Native GitHub Actions package verification is in progress. No physical launch on Windows or Linux is claimed.
 - Vhostra does not include Node.js or a Tailwind build toolchain in its runtime image. Laravel/Tailwind asset compilation requires a separate development toolchain.

@@ -3,7 +3,7 @@ import { changeLocalTrust, localTrustStatus } from '../dist-electron/local-trust
 
 const [caPath, platform] = process.argv.slice(2)
 assert.ok(caPath, 'A temporary CA certificate path is required.')
-assert.ok(['win32', 'linux'].includes(platform), 'This smoke test is for native Windows and Linux runners.')
+assert.equal(platform, 'linux', 'This smoke test is for the Linux runner, where the trust flow can be verified without a desktop confirmation UI.')
 
 try {
   const before = await localTrustStatus(caPath, platform)
