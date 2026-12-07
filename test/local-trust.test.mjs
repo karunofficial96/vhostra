@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { X509Certificate } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -60,6 +61,35 @@ test('Linux trust status compares parsed anchor certificates instead of trust-li
     else process.env.PATH = priorPath
     if (priorBundle === undefined) delete process.env.VHOSTRA_TEST_TRUST_BUNDLE
     else process.env.VHOSTRA_TEST_TRUST_BUNDLE = priorBundle
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Windows trust status matches CertUtil SHA-1 fingerprints with platform whitespace', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-windows-trust-status-'))
+  const ca = path.join(root, 'ca.pem')
+  const certutil = path.join(root, 'certutil.exe')
+  const priorPath = process.env.PATH
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '2', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', path.join(root, 'ca.key'), '-out', ca], { stdio: 'ignore' })
+    const fingerprint = new X509Certificate(await readFile(ca)).fingerprint.replaceAll(':', '').toUpperCase()
+    const spacedFingerprint = fingerprint.match(/.{2}/g).join(' ')
+    await writeFile(certutil, `#!/bin/sh\nprintf 'Cert Hash(sha1): ${spacedFingerprint}\\n'\n`)
+    await chmod(certutil, 0o700)
+    process.env.PATH = `${root}${path.delimiter}${priorPath ?? ''}`
+
+    const trusted = await localTrustStatus(ca, 'win32')
+    assert.equal(trusted.available, true, trusted.message)
+    assert.equal(trusted.trusted, true)
+
+    const other = path.join(root, 'other.pem')
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '2', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', path.join(root, 'other.key'), '-out', other], { stdio: 'ignore' })
+    const untrusted = await localTrustStatus(other, 'win32')
+    assert.equal(untrusted.available, true, untrusted.message)
+    assert.equal(untrusted.trusted, false)
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH
+    else process.env.PATH = priorPath
     await rm(root, { recursive: true, force: true })
   }
 })

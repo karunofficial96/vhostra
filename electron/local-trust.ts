@@ -37,12 +37,19 @@ async function command(file: string, args: string[]) {
 }
 
 async function strictCommand(file: string, args: string[]) {
-  try { return await exec(file, args, { timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }) }
+  try { return await exec(file, args, { timeout: 60000, maxBuffer: 1024 * 1024, windowsHide: true }) }
   catch (error) {
     const result = error as NodeJS.ErrnoException & { code?: number }
     if (typeof result.code === 'number') throw new Error(`Native certificate trust command failed (exit code ${result.code}).`)
     throw error
   }
+}
+
+function commandOutputHasFingerprint(output: string, fingerprint: string) {
+  return output.split(/\r?\n/).some(line => {
+    const hash = line.match(/(?:SHA-1 hash|Cert Hash\(sha1\))\s*:\s*(.*)$/i)?.[1]
+    return !!hash && hash.replace(/[^a-f0-9]/gi, '').toUpperCase() === fingerprint
+  })
 }
 
 function containsFingerprint(pemBundle: string, fingerprint: string) {
@@ -109,7 +116,7 @@ export async function localTrustStatus(caPath: string, platform = process.platfo
       if (!state.available) throw new Error('The Linux trust store is unavailable.')
     }
     else return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform, message: 'Certificate trust is not supported on this operating system.' }
-    if (platform !== 'linux') trusted = output.replaceAll(':', '').toUpperCase().includes(fingerprint)
+    if (platform !== 'linux') trusted = commandOutputHasFingerprint(output, fingerprint)
     return { available: true, trusted, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform === 'darwin' ? 'Current user login keychain' : platform === 'win32' ? 'Current user Trusted Root Certification Authorities' : 'Operating system trust store', message: trusted ? 'Vhostra local CA is trusted on this device.' : 'Vhostra local CA is not trusted on this device.' }
   } catch {
     return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, store: platform, message: platform === 'linux' ? 'The p11-kit trust utility is unavailable; this Linux device trust store could not be checked.' : 'The native device trust store could not be checked.' }
@@ -128,7 +135,7 @@ export async function changeLocalTrust(caPath: string, action: 'install' | 'remo
     if (action === 'install') await strictCommand('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
     else await strictCommand('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
   } else if (platform === 'win32') {
-    if (action === 'install') await strictCommand('certutil.exe', ['-user', '-addstore', 'Root', caPath])
+    if (action === 'install') await strictCommand('certutil.exe', ['-user', '-f', '-addstore', 'Root', caPath])
     else await strictCommand('certutil.exe', ['-user', '-delstore', 'Root', thumbprint])
   } else if (platform === 'linux') {
     // pkexec obtains authorization through the desktop's configured polkit
