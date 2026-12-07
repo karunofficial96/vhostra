@@ -72,8 +72,7 @@ jobs:
         run: |
           ca_root="$(mktemp -d)"
           trap 'rm -rf "$ca_root"' EXIT
-          export MSYS_NO_PATHCONV=1
-          openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+          MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
             -keyout "$ca_root/test-ca.key" -out "$ca_root/test-ca.pem" -days 2 \
             -subj '/CN=Vhostra Local Development CA' \
             -addext 'basicConstraints=critical,CA:TRUE' \
@@ -89,9 +88,7 @@ jobs:
       - name: Install RPM inspection tool
         if: matrix.platform == 'linux'
         run: |
-          packages=(rpm)
-          if [ '${{ matrix.label }}' = linux-x64 ]; then packages+=(p11-kit-tools); fi
-          sudo apt-get update && sudo apt-get install -y "${packages[@]}"
+          sudo apt-get update && sudo apt-get install -y rpm
       - name: Build native packages
         shell: bash
         env:

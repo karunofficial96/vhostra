@@ -36,6 +36,54 @@ async function command(file: string, args: string[]) {
   }
 }
 
+async function strictCommand(file: string, args: string[]) {
+  try { return await exec(file, args, { timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }) }
+  catch (error) {
+    const result = error as NodeJS.ErrnoException & { code?: number }
+    if (typeof result.code === 'number') throw new Error(`Native certificate trust command failed (exit code ${result.code}).`)
+    throw error
+  }
+}
+
+function containsFingerprint(pemBundle: string, fingerprint: string) {
+  const certificates = pemBundle.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? []
+  return certificates.some(pem => {
+    try { return new X509Certificate(pem).fingerprint.replaceAll(':', '').toUpperCase() === fingerprint }
+    catch { return false }
+  })
+}
+
+async function linuxTrustState(fingerprint: string) {
+  const DebianBundles = ['/etc/ssl/certs/ca-certificates.crt']
+  let bundleAvailable = false
+  for (const bundle of DebianBundles) {
+    try {
+      const contents = await fs.readFile(bundle, 'utf8')
+      bundleAvailable = true
+      if (containsFingerprint(contents, fingerprint)) return { available: true, trusted: true }
+    } catch { /* This distribution may not use the Debian CA bundle. */ }
+  }
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vhostra-trust-check-'))
+  try {
+    const bundle = path.join(directory, 'ca-anchors.pem')
+    await exec('trust', ['extract', '--filter=ca-anchors', '--format=pem-bundle', bundle], { timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
+    const contents = await fs.readFile(bundle, 'utf8')
+    return { available: true, trusted: containsFingerprint(contents, fingerprint) }
+  } catch {
+    if (bundleAvailable) return { available: true, trusted: false }
+    throw new Error('The p11-kit or system certificate trust bundle is unavailable.')
+  } finally { await fs.rm(directory, { recursive: true, force: true }) }
+}
+
+async function linuxUpdateCaCertificatesPath() {
+  for (const file of ['/usr/sbin/update-ca-certificates', '/usr/bin/update-ca-certificates']) {
+    try { await fs.access(file); return file }
+    catch { /* Try the other standard Debian-family location. */ }
+  }
+  return undefined
+}
+
 export async function localTrustStatus(caPath: string, platform = process.platform, serverPath?: string): Promise<LocalTrustStatus> {
   let ca: X509Certificate
   try { ca = await readCa(caPath) }
@@ -56,21 +104,9 @@ export async function localTrustStatus(caPath: string, platform = process.platfo
     if (platform === 'darwin') output = await command('/usr/bin/security', ['find-certificate', '-a', '-Z', path.join(os.homedir(), 'Library/Keychains/login.keychain-db')])
     else if (platform === 'win32') output = await command('certutil.exe', ['-user', '-store', 'Root', ca.fingerprint])
     else if (platform === 'linux') {
-      // `trust list` formats certificate identity as a PKCS#11 URI and does
-      // not consistently print the X.509 fingerprint. Export the actual
-      // anchors and compare parsed certificates instead of matching display
-      // text, which can otherwise report a successful install as untrusted.
-      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vhostra-trust-check-'))
-      try {
-        const bundle = path.join(directory, 'ca-anchors.pem')
-        await exec('trust', ['extract', '--filter=ca-anchors', '--format=pem-bundle', bundle], { timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
-        const contents = await fs.readFile(bundle, 'utf8')
-        const certificates = contents.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? []
-        trusted = certificates.some(pem => {
-          try { return new X509Certificate(pem).fingerprint.replaceAll(':', '').toUpperCase() === fingerprint }
-          catch { return false }
-        })
-      } finally { await fs.rm(directory, { recursive: true, force: true }) }
+      const state = await linuxTrustState(fingerprint)
+      trusted = state.trusted
+      if (!state.available) throw new Error('The Linux trust store is unavailable.')
     }
     else return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform, message: 'Certificate trust is not supported on this operating system.' }
     if (platform !== 'linux') trusted = output.replaceAll(':', '').toUpperCase().includes(fingerprint)
@@ -84,17 +120,37 @@ export async function changeLocalTrust(caPath: string, action: 'install' | 'remo
   const ca = await readCa(caPath)
   if (action === 'install' && new Date(ca.validTo).getTime() <= Date.now()) throw new Error('The Vhostra certificate authority has expired. Rotate it with explicit user consent before installing device trust.')
   const thumbprint = ca.fingerprint.replaceAll(':', '').toUpperCase()
+  const before = await localTrustStatus(caPath, platform)
+  if (!before.available) throw new Error(before.message)
+  if (before.trusted === (action === 'install') && !(platform === 'linux' && action === 'remove')) return before
   if (platform === 'darwin') {
     const keychain = path.join(os.homedir(), 'Library/Keychains/login.keychain-db')
-    if (action === 'install') await command('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
-    else await command('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
+    if (action === 'install') await strictCommand('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
+    else await strictCommand('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
   } else if (platform === 'win32') {
-    if (action === 'install') await command('certutil.exe', ['-user', '-addstore', 'Root', caPath])
-    else await command('certutil.exe', ['-user', '-delstore', 'Root', thumbprint])
+    if (action === 'install') await strictCommand('certutil.exe', ['-user', '-addstore', 'Root', caPath])
+    else await strictCommand('certutil.exe', ['-user', '-delstore', 'Root', thumbprint])
   } else if (platform === 'linux') {
     // pkexec obtains authorization through the desktop's configured polkit
     // agent. The certificate path and action are fixed arguments; no shell runs.
-    await command('pkexec', ['trust', 'anchor', ...(action === 'remove' ? ['--remove'] : ['--store']), caPath])
+    const updateCaCertificates = await linuxUpdateCaCertificatesPath()
+    if (updateCaCertificates) {
+      const target = `/usr/local/share/ca-certificates/vhostra-${thumbprint.toLowerCase()}.crt`
+      if (action === 'install') {
+        await strictCommand('pkexec', ['/usr/bin/install', '-d', '-m', '0755', '/usr/local/share/ca-certificates'])
+        await strictCommand('pkexec', ['/usr/bin/install', '-m', '0644', caPath, target])
+      } else await strictCommand('pkexec', ['/usr/bin/rm', '-f', target])
+      try { await strictCommand('pkexec', [updateCaCertificates]) }
+      catch (error) {
+        if (action === 'install') {
+          await strictCommand('pkexec', ['/usr/bin/rm', '-f', target]).catch(() => undefined)
+          await strictCommand('pkexec', [updateCaCertificates]).catch(() => undefined)
+        }
+        throw error
+      }
+    } else {
+      await strictCommand('pkexec', ['trust', 'anchor', ...(action === 'remove' ? ['--remove'] : ['--store']), caPath])
+    }
   } else throw new Error('Vhostra certificate trust changes are not supported on this operating system.')
   const status = await localTrustStatus(caPath, platform)
   if (!status.available || status.trusted !== (action === 'install')) throw new Error(`The native trust store did not confirm the requested change. ${status.message}`)
