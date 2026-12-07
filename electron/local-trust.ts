@@ -52,12 +52,28 @@ export async function localTrustStatus(caPath: string, platform = process.platfo
   } catch { /* TLS leaf may not exist until the runtime first starts with HTTPS enabled. */ }
   try {
     let output = ''
+    let trusted = false
     if (platform === 'darwin') output = await command('/usr/bin/security', ['find-certificate', '-a', '-Z', path.join(os.homedir(), 'Library/Keychains/login.keychain-db')])
     else if (platform === 'win32') output = await command('certutil.exe', ['-user', '-store', 'Root', ca.fingerprint])
-    else if (platform === 'linux') output = await command('trust', ['list', '--filter=ca-anchors'])
+    else if (platform === 'linux') {
+      // `trust list` formats certificate identity as a PKCS#11 URI and does
+      // not consistently print the X.509 fingerprint. Export the actual
+      // anchors and compare parsed certificates instead of matching display
+      // text, which can otherwise report a successful install as untrusted.
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vhostra-trust-check-'))
+      try {
+        const bundle = path.join(directory, 'ca-anchors.pem')
+        await exec('trust', ['extract', '--filter=ca-anchors', '--format=pem-bundle', bundle], { timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
+        const contents = await fs.readFile(bundle, 'utf8')
+        const certificates = contents.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? []
+        trusted = certificates.some(pem => {
+          try { return new X509Certificate(pem).fingerprint.replaceAll(':', '').toUpperCase() === fingerprint }
+          catch { return false }
+        })
+      } finally { await fs.rm(directory, { recursive: true, force: true }) }
+    }
     else return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform, message: 'Certificate trust is not supported on this operating system.' }
-    const normalized = output.replaceAll(':', '').toUpperCase()
-    const trusted = normalized.includes(fingerprint)
+    if (platform !== 'linux') trusted = output.replaceAll(':', '').toUpperCase().includes(fingerprint)
     return { available: true, trusted, fingerprint, expiresAt: ca.validTo, certificateExpiresAt, certificateValid, store: platform === 'darwin' ? 'Current user login keychain' : platform === 'win32' ? 'Current user Trusted Root Certification Authorities' : 'Operating system trust store', message: trusted ? 'Vhostra local CA is trusted on this device.' : 'Vhostra local CA is not trusted on this device.' }
   } catch {
     return { available: false, trusted: false, fingerprint, expiresAt: ca.validTo, store: platform, message: platform === 'linux' ? 'The p11-kit trust utility is unavailable; this Linux device trust store could not be checked.' : 'The native device trust store could not be checked.' }

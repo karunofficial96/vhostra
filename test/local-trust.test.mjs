@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { changeLocalTrust, localTrustStatus } from '../dist-electron/local-trust.js'
@@ -29,6 +29,39 @@ test('local certificate trust refuses a leaf certificate even with the Vhostra C
     assert.match(status.message, /certificate authority is not available/)
     await assert.rejects(changeLocalTrust(leaf, 'install', 'unsupported'), /not a Vhostra CA/)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('Linux trust status compares parsed anchor certificates instead of trust-list display text', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-linux-trust-status-'))
+  const ca = path.join(root, 'ca.pem')
+  const bundle = path.join(root, 'anchors.pem')
+  const trust = path.join(root, 'trust')
+  const priorPath = process.env.PATH
+  const priorBundle = process.env.VHOSTRA_TEST_TRUST_BUNDLE
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '2', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', path.join(root, 'ca.key'), '-out', ca], { stdio: 'ignore' })
+    await writeFile(bundle, await readFile(ca))
+    await writeFile(trust, '#!/bin/sh\n[ "$1" = extract ] || exit 2\nfor output do :; done\ncp "$VHOSTRA_TEST_TRUST_BUNDLE" "$output"\n')
+    await chmod(trust, 0o700)
+    process.env.PATH = `${root}${path.delimiter}${priorPath ?? ''}`
+    process.env.VHOSTRA_TEST_TRUST_BUNDLE = bundle
+
+    const trusted = await localTrustStatus(ca, 'linux')
+    assert.equal(trusted.available, true, trusted.message)
+    assert.equal(trusted.trusted, true)
+
+    const other = path.join(root, 'other.pem')
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '2', '-subj', '/CN=Vhostra Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', path.join(root, 'other.key'), '-out', other], { stdio: 'ignore' })
+    const untrusted = await localTrustStatus(other, 'linux')
+    assert.equal(untrusted.available, true, untrusted.message)
+    assert.equal(untrusted.trusted, false)
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH
+    else process.env.PATH = priorPath
+    if (priorBundle === undefined) delete process.env.VHOSTRA_TEST_TRUST_BUNDLE
+    else process.env.VHOSTRA_TEST_TRUST_BUNDLE = priorBundle
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('certificate status validates the leaf SAN, validity period, issuer and CA signature', async () => {
