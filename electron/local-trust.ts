@@ -37,12 +37,23 @@ async function command(file: string, args: string[]) {
 }
 
 async function strictCommand(file: string, args: string[]) {
-  try { return await exec(file, args, { timeout: 60000, maxBuffer: 1024 * 1024, windowsHide: true }) }
+  try { return await exec(file, args, { timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true }) }
   catch (error) {
     const result = error as NodeJS.ErrnoException & { code?: number }
     if (typeof result.code === 'number') throw new Error(`Native certificate trust command failed (exit code ${result.code}).`)
     throw error
   }
+}
+
+function windowsTrustCommand(action: 'install' | 'remove', caPath: string, fingerprint: string) {
+  // Use the current-user certificate API directly. certutil -addstore can wait
+  // for an interactive confirmation on headless/non-interactive processes.
+  // PowerShell's encoded command keeps file paths out of nested shell quoting.
+  const pathLiteral = `'${caPath.replaceAll("'", "''")}'`
+  const command = action === 'install'
+    ? `$ErrorActionPreference='Stop'; $certificate=[System.Security.Cryptography.X509Certificates.X509Certificate2]::new(${pathLiteral}); $store=[System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser'); $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); try { $store.Add($certificate) } finally { $store.Close() }`
+    : `$ErrorActionPreference='Stop'; $store=[System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser'); $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); try { foreach ($certificate in @($store.Certificates | Where-Object { $_.Thumbprint -eq '${fingerprint}' })) { $store.Remove($certificate) } } finally { $store.Close() }`
+  return ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
 }
 
 function commandOutputHasFingerprint(output: string, fingerprint: string) {
@@ -135,8 +146,7 @@ export async function changeLocalTrust(caPath: string, action: 'install' | 'remo
     if (action === 'install') await strictCommand('/usr/bin/security', ['add-trusted-cert', '-r', 'trustRoot', '-k', keychain, caPath])
     else await strictCommand('/usr/bin/security', ['delete-certificate', '-Z', thumbprint, keychain])
   } else if (platform === 'win32') {
-    if (action === 'install') await strictCommand('certutil.exe', ['-user', '-f', '-addstore', 'Root', caPath])
-    else await strictCommand('certutil.exe', ['-user', '-delstore', 'Root', thumbprint])
+    await strictCommand('powershell.exe', windowsTrustCommand(action, caPath, thumbprint))
   } else if (platform === 'linux') {
     // pkexec obtains authorization through the desktop's configured polkit
     // agent. The certificate path and action are fixed arguments; no shell runs.
