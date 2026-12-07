@@ -136,6 +136,22 @@ function createRuntimeController() {
         () => store.getState(),
         (message) => store.updateLocalhostWelcome(message),
         testScope,
+        undefined,
+        undefined,
+        async () => {
+            if (!primaryWindow) return false;
+            const choice = await dialog.showMessageBox(primaryWindow, {
+                type: "warning",
+                title: "Migrate Vhostra to AlmaLinux 10?",
+                message: "Vhostra will make local recovery copies and validate the AlmaLinux runtime before switching.",
+                detail: "If MariaDB needs migration, websites are paused while a consistent local logical backup is restored into a separate AlmaLinux database and tested with an isolated copy of the sites. Vhostra keeps the existing MariaDB series; the pinned EL10 RPM patch version may be newer within that same series. The original MariaDB image and raw data directory are retained locally for recovery. A short database lock is used during the final snapshot. The migration backup remains on this device until you explicitly remove it.",
+                buttons: ["Cancel", "Back up and validate"],
+                defaultId: 0,
+                cancelId: 0,
+                noLink: true,
+            });
+            return choice.response === 1;
+        },
     );
     hosts = new HostsFileManager(path.join(store.layout.root, "temporary"), path.join(store.layout.backups, "hosts"));
     const controller = services;

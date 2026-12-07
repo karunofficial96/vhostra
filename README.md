@@ -440,6 +440,12 @@ OpenLiteSpeed validation treats a strictly warning-only exit status 1 as reviewa
 
 ## Independent persistent MariaDB
 
+`vhostra-mariadb` now uses the same AlmaLinux 10.3 minimal base as web/PHP and
+the official MariaDB EL10 RPM repository. Existing Debian-backed profiles
+require the explicit isolated logical migration described in
+[AlmaLinux MariaDB runtime](docs/almalinux-mariadb.md). The original raw data,
+image configuration and verified backup are retained for recovery.
+
 `vhostra-mariadb` uses a purpose-built `vhostra-mariadb:build-…` image based on the official MariaDB image for the datadir's recorded series (new profiles: 11.8). The existing profile's datadir records 11.8.6. Supported recorded series are 10.6, 10.11, 11.4 and 11.8; unknown/missing legacy version metadata is refused for recovery with the original server, rather than reset or implicitly upgraded. The image contains MariaDB, tiny socat bridges and bounded log rotation; it does not duplicate web servers/PHP. Test profiles use their own scoped container/network names.
 
 The existing platform-selected local application-data root remains authoritative:

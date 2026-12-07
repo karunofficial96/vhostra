@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { StoreLayout } from './store.js'
+import { mariaDbStoragePaths, type StoreLayout } from './store.js'
 export async function directoryBytes(root: string, maxEntries = 100000): Promise<{ bytes: number; partial: boolean }> {
   let bytes = 0; let entries = 0; let partial = false
   const visit = async (directory: string): Promise<void> => {
@@ -23,7 +23,7 @@ export async function localStorageUsage(layout: StoreLayout, applicationPaths: s
     ['Desktop application', applicationPaths], ['Settings', [layout.settings, path.join(layout.root, 'onboarding.json')]],
     ['Canonical Site records and managed Site files', [layout.sites]],
     ['Generated native configuration', [layout.configuration.generated]], ['Runtime configuration and build context', Object.values(layout.runtime)],
-    ['Logs', [layout.logs]], ['Recovery backups', [layout.backups]], ['MariaDB persistent data', [layout.persistentData.mariaDb]],
+    ['Logs', [layout.logs]], ['Recovery backups', [layout.backups]], ['MariaDB persistent data', mariaDbStoragePaths(layout)],
     ['Other managed configuration, certificates, cache and exports', [layout.configuration.source, layout.configuration.custom, layout.configuration.imported, layout.certificates.directory, layout.screenshots, layout.exports]],
   ] as Array<[string, string[]]>
   const rows = []

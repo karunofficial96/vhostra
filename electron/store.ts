@@ -1,7 +1,7 @@
 import { previewMatches } from './site-url.js'
 import { fingerprint, siteDefinition, differences, type RestoreChoices } from './reconciliation.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, promises as fs, readFileSync } from 'node:fs'
+import { createReadStream, existsSync, lstatSync, promises as fs, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { importedMetadata, type NativeImportPreview } from './config-import.js'
 
@@ -27,6 +27,40 @@ export interface StoreLayout {
   configuration: { source: string; custom: string; imported: string; generated: string }
   runtime: { apache: string; nginx: string; openLiteSpeed: string; php: string; mariaDb: string; phpMyAdmin: string; redis: string; memcached: string }
   certificates: { directory: string; public: string; private: string }; persistentData: { mariaDb: string }; logs: string
+}
+
+/** Locate both the active MariaDB data directory and any retained migration
+ * generations. Only direct, app-owned directories are returned. */
+export function mariaDbStoragePaths(layout: StoreLayout): string[] {
+  const dataRoot = path.dirname(layout.persistentData.mariaDb)
+  const paths = new Set<string>([layout.persistentData.mariaDb])
+  try {
+    for (const name of readdirSync(dataRoot)) {
+      if (name === 'mariadb' || /^mariadb-alma10-[a-f0-9]{16}$/.test(name)) {
+        const target = path.join(dataRoot, name)
+        if (lstatSync(target).isDirectory() && !lstatSync(target).isSymbolicLink()) paths.add(target)
+      }
+    }
+  } catch { /* Fresh profile. */ }
+  try {
+    const pointer = JSON.parse(readFileSync(path.join(layout.runtime.mariaDb, 'active-data.json'), 'utf8'))
+    if (typeof pointer.relativePath === 'string' && !path.isAbsolute(pointer.relativePath)) {
+      const target = path.resolve(layout.root, pointer.relativePath)
+      if (target.startsWith(path.resolve(dataRoot) + path.sep) && paths.has(target)) paths.add(target)
+    }
+  } catch { /* The default data path is active. */ }
+  return [...paths]
+}
+export function activeMariaDbDataPath(layout: StoreLayout): string {
+  const marker = path.join(layout.runtime.mariaDb, 'active-data.json')
+  try {
+    const pointer = JSON.parse(readFileSync(marker, 'utf8'))
+    if (typeof pointer.relativePath === 'string' && !path.isAbsolute(pointer.relativePath)) {
+      const target = path.resolve(layout.root, pointer.relativePath)
+      if (mariaDbStoragePaths(layout).includes(target)) return target
+    }
+  } catch { /* The default data path is active. */ }
+  return layout.persistentData.mariaDb
 }
 
 export const defaultServicePorts: ServicePorts = { http: 80, https: 443, mariadb: 3306, redis: 6379, memcached: 11211, phpMyAdmin: 9080 }
@@ -447,7 +481,7 @@ export class VhostraStore {
   }
   async assertResetSafe() {
     const state = await this.getState()
-    const targets = [path.dirname(this.layout.runtime.apache), this.layout.persistentData.mariaDb, this.layout.certificates.directory, this.layout.configuration.generated]
+    const targets = [path.dirname(this.layout.runtime.apache), ...mariaDbStoragePaths(this.layout), this.layout.certificates.directory, this.layout.configuration.generated]
     for (const target of targets) {
       const resolved = await fs.realpath(target).catch(() => path.resolve(target))
       const realRoot = await fs.realpath(this.layout.root)
@@ -473,7 +507,7 @@ export class VhostraStore {
       if (keepSites && entry.name === path.basename(this.layout.runtime.mariaDb)) continue
       await fs.rm(path.join(runtimeRoot, entry.name), { recursive: true, force: true })
     }
-    if (!keepSites) for (const target of [this.layout.persistentData.mariaDb, this.layout.certificates.directory]) await fs.rm(target, { recursive: true, force: true })
+    if (!keepSites) for (const target of [...mariaDbStoragePaths(this.layout), this.layout.certificates.directory]) await fs.rm(target, { recursive: true, force: true })
     await this.writeJson(this.layout.settings, keepSites ? { ...defaults, ports: previousPorts } : defaults)
     await this.saveOnboarding({ completed: false, theme: 'system', server: defaults.selectedWebServer, php: defaults.selectedPhpVersion, cache: 'none' })
     // Generated native configuration is reproducible; delete positively owned files only.
@@ -526,7 +560,7 @@ export class VhostraStore {
   }
   private directories() {
     const { configuration, runtime, certificates } = this.layout
-    return { root: this.layout.root, sites: this.layout.sites, virtualHosts: this.layout.virtualHosts, screenshots: this.layout.screenshots, exports: this.layout.exports, backups: this.layout.backups, logs: this.layout.logs, ...configuration, ...runtime, certificates: certificates.directory, publicCertificates: certificates.public, privateCertificates: certificates.private, mariaDbData: this.layout.persistentData.mariaDb }
+    return { root: this.layout.root, sites: this.layout.sites, virtualHosts: this.layout.virtualHosts, screenshots: this.layout.screenshots, exports: this.layout.exports, backups: this.layout.backups, logs: this.layout.logs, ...configuration, ...runtime, certificates: certificates.directory, publicCertificates: certificates.public, privateCertificates: certificates.private, mariaDbData: activeMariaDbDataPath(this.layout) }
   }
   private async migrateUnifiedSites() {
     const legacyFiles = (await fs.readdir(this.layout.virtualHosts)).filter(name => name.endsWith('.json'))

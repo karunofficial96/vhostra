@@ -4,16 +4,18 @@ set -eu
 LSPHP_BIN="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION:?}/bin/lsphp"
 test -x "$LSPHP_BIN" || { echo "Vhostra build error: requested LSPHP runtime is unavailable" >&2; exit 64; }
 
-# The stock OLS config dispatches `fcgi-bin/lsphp` through the `lsphp8` link.
-# Updating text references alone leaves that link pointing at the base image's
-# bundled runtime, so replace it atomically before OpenLiteSpeed starts.
+# The stock OLS config hardcodes the repository's default LSPHP release in its
+# extProcessor path. Retarget that path and the compatibility link before OLS
+# starts so requests always run the user-selected PHP package.
 ln -sfn "$LSPHP_BIN" /usr/local/lsws/fcgi-bin/lsphp8
 
 # Apply the generated, server-neutral Vhostra virtual hosts to the stock OLS
 # configuration at container start. The pristine image config is restored first
 # so a restart cannot accumulate duplicate listener mappings or vhost blocks.
 cp /usr/local/lsws/conf/httpd_config.vhostra-base.conf /usr/local/lsws/conf/httpd_config.conf
-cp /usr/local/share/vhostra/supervisor-base.conf /etc/supervisor/conf.d/vhostra.conf
+sed -Ei 's|(path[[:space:]]+\$SERVER_ROOT/lsphp)[0-9]+(/bin/lsphp)|\1'"$VHOSTRA_LSPHP_VERSION"'\2|' /usr/local/lsws/conf/httpd_config.conf
+grep -Eq "^[[:space:]]*path[[:space:]]+\\\$SERVER_ROOT/lsphp${VHOSTRA_LSPHP_VERSION}/bin/lsphp$" /usr/local/lsws/conf/httpd_config.conf || { echo "Vhostra build error: OpenLiteSpeed did not select LSPHP ${VHOSTRA_LSPHP_VERSION}" >&2; exit 65; }
+cp /usr/local/share/vhostra/supervisor-base.conf /etc/supervisord.d/vhostra.ini
 # OLS creates sibling .conf0 backups while reloading/restarting. The generated
 # host mount stays read-only and authoritative; only this disposable working
 # copy can be modified by native OLS tooling. No document-root tree is copied.
@@ -48,19 +50,18 @@ sed -i '/PHP_LSAPI_CHILDREN=4/a\    env LSAPI_MAX_IDLE_CHILDREN=1\n    env LSAPI
 # their stopped state for explicit service controls.
 for service in redis memcached; do
   eval 'enabled=${VHOSTRA_'"$(printf '%s' "$service" | tr 'a-z' 'A-Z')"':-false}'
-  if [ "$enabled" = true ]; then sed -i "/\[program:$service\]/,/^$/s/autostart=false/autostart=true/" /etc/supervisor/conf.d/vhostra.conf; fi
+  if [ "$enabled" = true ]; then sed -i "/\[program:$service\]/,/^$/s/autostart=false/autostart=true/" /etc/supervisord.d/vhostra.ini; fi
 done
 if [ "${VHOSTRA_WEB_SERVER:-openlitespeed}" != openlitespeed ]; then
-  sed -i '/\[program:php-backend\]/,/^$/s/autostart=false/autostart=true/' /etc/supervisor/conf.d/vhostra.conf
-  sed -i '/\[program:site-log-maintenance\]/,/^$/s/autostart=false/autostart=true/' /etc/supervisor/conf.d/vhostra.conf
+  sed -i '/\[program:php-backend\]/,/^$/s/autostart=false/autostart=true/' /etc/supervisord.d/vhostra.ini
+  sed -i '/\[program:site-log-maintenance\]/,/^$/s/autostart=false/autostart=true/' /etc/supervisord.d/vhostra.ini
 fi
 
 # Keep PHP's implementation details out of HTTP responses for every selected
 # LSPHP package. The version selector is always two digits (81 through 85).
-PHP_VERSION="${VHOSTRA_LSPHP_VERSION%?}.${VHOSTRA_LSPHP_VERSION#?}"
 OPCACHE_ENABLED=1
 [ "${VHOSTRA_OPCACHE:-true}" = true ] || OPCACHE_ENABLED=0
-PHP_INI="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php/${PHP_VERSION}/litespeed/php.ini"
+PHP_INI="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.ini"
 sed -i '/; Vhostra PHP policy begin/,/; Vhostra PHP policy end/d' "$PHP_INI"
 {
   printf '\n; Vhostra PHP policy begin\nexpose_php=Off\nopcache.enable=%s\nopcache.memory_consumption=64\nupload_max_filesize=64M\npost_max_size=65M\n' "$OPCACHE_ENABLED"
@@ -68,13 +69,12 @@ sed -i '/; Vhostra PHP policy begin/,/; Vhostra PHP policy end/d' "$PHP_INI"
   printf '; Vhostra PHP policy end\n'
 } >> "$PHP_INI"
 
-# LiteSpeed scans mods-available directly, including separately packaged Zend
-# modules. Remove legacy duplicate directives and toggle the package INI itself.
-PHP_INI="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php/${PHP_VERSION}/litespeed/php.ini"
+# LiteSpeed scans php.d directly. Remove legacy duplicate directives and toggle
+# the exact package INI so disabled modules stay unloaded.
 sed -i '/; Vhostra OPcache module$/d' "$PHP_INI"
 configure_extension() {
   extension="$1"; enabled="$2"
-  dir="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php/${PHP_VERSION}/mods-available"
+  dir="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.d"
   source="$(find "$dir" -maxdepth 1 -type f -name "*${extension}.ini" -print -quit)"
   disabled="$(find "$dir" -maxdepth 1 -type f -name "*${extension}.ini.disabled" -print -quit)"
   sed -i "/; Vhostra extension ${extension}$/d" "$PHP_INI"
@@ -96,27 +96,29 @@ for extension in $(printf '%s' "$extensions" | tr ',' '\n' | sort -u); do
   [ "$extension" = memcached ] && [ "${VHOSTRA_MEMCACHED:-false}" = true ] && enabled=true
   case ",${VHOSTRA_PHP_DISABLED_EXTENSIONS:-}," in *",${extension},"*) enabled=false;; esac
   configure_extension "$extension" "$enabled"
-  # Normal PHP-FPM keeps its own versioned SAPI module links. A module enabled
-  # only for LSPHP must never appear active under Apache or Nginx.
+  # Remi PHP-FPM has a separate php.d scan directory; toggle it independently.
+  fpm_dir="/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.d"
+  fpm_source="$(find "$fpm_dir" -maxdepth 1 -type f -name "*${extension}*.ini" -print -quit)"
+  fpm_disabled="$(find "$fpm_dir" -maxdepth 1 -type f -name "*${extension}*.ini.disabled" -print -quit)"
   if [ "$enabled" = true ]; then
-    phpenmod -v "$PHP_VERSION" -s fpm "$extension"
-  else
-    phpdismod -v "$PHP_VERSION" -s fpm "$extension"
+    if [ -n "$fpm_disabled" ]; then mv "$fpm_disabled" "${fpm_disabled%.disabled}"; fi
+  elif [ -n "$fpm_source" ]; then
+    mv "$fpm_source" "$fpm_source.disabled"
   fi
 done
 
-FPM_INI="/etc/php/${PHP_VERSION}/fpm/php.ini"
+FPM_INI="/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.ini"
 sed -i '/; Vhostra PHP policy begin/,/; Vhostra PHP policy end/d' "$FPM_INI"
 {
   printf '\n; Vhostra PHP policy begin\nexpose_php=Off\nopcache.enable=%s\nopcache.memory_consumption=64\nupload_max_filesize=64M\npost_max_size=65M\n' "$OPCACHE_ENABLED"
   cat /etc/vhostra/php/vhostra.ini
   printf '; Vhostra PHP policy end\n'
 } >> "$FPM_INI"
-rm -f "/etc/php/${PHP_VERSION}/fpm/pool.d/www.conf"
-cat > "/etc/php/${PHP_VERSION}/fpm/pool.d/vhostra.conf" <<'FPM_POOL'
+rm -f "/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php-fpm.d/www.conf"
+cat > "/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php-fpm.d/vhostra.conf" <<'FPM_POOL'
 [vhostra]
 user = nobody
-group = nogroup
+group = nobody
 listen = 127.0.0.1:8089
 listen.allowed_clients = 127.0.0.1
 pm = ondemand
@@ -164,6 +166,10 @@ fi
 # Preserve the stock protected context's authentication policy while providing
 # its empty managed directory for strict native configuration validation.
 mkdir -p /var/log/vhostra /run/mysqld /var/www/html/protected
+mkdir -p /var/lib/redis
+if getent passwd redis >/dev/null && grep -Eq '^[[:space:]]*user[[:space:]]+redis([[:space:]]|$)' /etc/redis/vhostra.conf; then
+  chown -R redis:redis /var/lib/redis
+fi
 ln -sfn /run/mysqld/mysqld.sock /tmp/mysql.sock
 # This is a Vhostra-managed built-in document root. OLS deliberately rejects
 # symlinks which leave its vhost root, so seed the immutable bundled source on
@@ -180,4 +186,4 @@ chmod 0644 /var/www/html/phpmyadmin/config.inc.php
 chmod -R a+rX /var/www/html
 # Validate generated native syntax before any managed web/database process starts.
 /usr/local/bin/vhostra-web-server --validate
-exec /usr/bin/supervisord -c /etc/supervisor/supervisord.conf
+exec /usr/bin/supervisord -c /etc/supervisord.conf
