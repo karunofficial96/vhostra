@@ -86,12 +86,16 @@ jobs:
         shell: bash
         run: |
           read -r -a cpu_flags <<< "$(awk '/^flags[[:space:]]*:/ { sub(/^flags[[:space:]]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo)"
-          for feature in avx avx2 bmi1 bmi2 fma lzcnt movbe popcnt sse4_1 sse4_2; do
+          for feature in avx avx2 bmi1 bmi2 fma movbe popcnt sse4_1 sse4_2; do
             if [[ ! " ${cpu_flags[*]} " =~ " ${feature} " ]]; then
               echo "The native x64 packaging runner does not expose required x86-64-v3 feature: $feature"
               exit 1
             fi
           done
+          if [[ ! " ${cpu_flags[*]} " =~ " lzcnt " && ! " ${cpu_flags[*]} " =~ " abm " ]]; then
+            echo 'The native x64 packaging runner does not expose required x86-64-v3 feature: lzcnt/abm'
+            exit 1
+          fi
       - name: Install RPM inspection tool
         if: matrix.platform == 'linux'
         run: |
