@@ -1,6 +1,6 @@
 # Vhostra distribution
 
-`package.json` is the version source; `package-lock.json` carries the matching root package version. Vhostra 1.1.3 is the current stable release. The [installation guide](install.md) describes the 1.1.3 packages and retains platform verification limitations. The [v1.0.9 upgrade test](v1.0.9-upgrade-test.md) remains a historical test procedure for upgrading from v1.0.8.
+`package.json` is the version source; `package-lock.json` carries the matching root package version. Vhostra 1.1.4 is the current stable release. The [installation guide](install.md) describes the 1.1.4 packages and retains platform verification limitations. The [v1.0.9 upgrade test](v1.0.9-upgrade-test.md) remains a historical test procedure for upgrading from v1.0.8.
 
 The manual [Package and release Vhostra](../.github/workflows/package-native.yml) workflow can verify a branch with a blank `tag` and `publish=false`. It builds on native macOS, Windows and Linux x64/ARM64 runners, runs platform packaging checks, merges exactly ten artifact files, and generates and verifies `SHA256SUMS` and `release-manifest.json`. A tagged run checks that `v<package-version>` exists and matches the package version. Only a separate tagged run with `publish=true` can invoke the release job. Normal pushes do not publish anything.
 
