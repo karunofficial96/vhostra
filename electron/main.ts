@@ -603,11 +603,12 @@ function registerIpc() {
         }
     });
     handle("vhostra:add-site", async (_event, input) => {
-        if (!(await fs.stat(input.documentRoot).catch(() => null))?.isDirectory()) throw new Error("Choose an existing host document-root directory.");
-        const result = await store.addSite(input);
+        const normalizedInput = { ...input, url: VhostraStore.normalizeSiteUrl(input.url) };
+        if (!(await fs.stat(normalizedInput.documentRoot).catch(() => null))?.isDirectory()) throw new Error("Choose an existing host document-root directory.");
+        const result = await store.addSite(normalizedInput);
         const mapping = await safelyEnsureHosts([
-            new URL(input.url).hostname,
-            ...(input.aliases ?? []),
+            new URL(normalizedInput.url).hostname,
+            ...(normalizedInput.aliases ?? []),
         ]);
         try { await services.applyConfiguration(); }
         catch (error) { mapping.message += ` The definition was saved, but runtime configuration requires retry: ${error instanceof Error ? error.message : String(error)}`; }

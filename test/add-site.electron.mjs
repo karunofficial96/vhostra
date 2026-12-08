@@ -1,0 +1,184 @@
+// Full Electron UI/IPC/runtime acceptance. Uses a temporary profile and a
+// unique Compose scope; it never targets the user's installed Vhostra project.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile, stat } from 'node:fs/promises'
+import http from 'node:http'
+import https from 'node:https'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { app, BrowserWindow } from 'electron'
+
+const profile = await mkdtemp(path.join(os.tmpdir(), 'vhostra-add-site-profile-'))
+const projects = await mkdtemp(path.join(os.tmpdir(), 'vhostra-add-site-projects-'))
+const scope = `vhostra-add-site-${process.pid}`
+process.env.VHOSTRA_TEST_SCOPE = scope
+app.setName('Vhostra Add Site E2E')
+app.setPath('userData', profile)
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const availablePort = () => new Promise((resolve, reject) => {
+  const server = net.createServer()
+  server.once('error', reject)
+  server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(error => error ? reject(error) : resolve(port)) })
+})
+const dockerState = () => execFileSync('docker', ['ps', '-a', '--format', '{{.ID}}\t{{.Names}}\t{{.State}}'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).map(line => line.split('\t')).filter(([, name]) => !name.startsWith(`${scope}-`)).sort(([a], [b]) => a.localeCompare(b))
+const fetchSite = (port, hostname, scheme = 'http') => new Promise((resolve, reject) => {
+  const transport = scheme === 'https' ? https : http
+  const request = transport.get({ hostname: '127.0.0.1', port, path: '/', headers: { Host: hostname }, ...(scheme === 'https' ? { rejectUnauthorized: false } : {}) }, response => {
+    let body = ''; response.setEncoding('utf8'); response.on('data', chunk => { body += chunk }); response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body }))
+  })
+  request.setTimeout(10000, () => request.destroy(new Error(`Timed out requesting ${hostname}`)))
+  request.once('error', reject)
+})
+
+const initialContainers = dockerState()
+let store, runtime, mainWindow, browserWindow, passed = false
+const deadline = setTimeout(() => app.exit(1), 12 * 60_000)
+try {
+  await app.whenReady()
+  const { VhostraStore } = await import('../dist-electron/store.js')
+  store = new VhostraStore(profile, path.resolve('dist-welcome'))
+  let state = await store.getState()
+  await store.saveOnboarding({ ...await store.getOnboarding(), completed: true, themeSaved: true, theme: 'light' })
+  const ports = {}
+  for (const service of ['http', 'https', 'phpMyAdmin', 'mariadb', 'redis', 'memcached']) ports[service] = await availablePort()
+  await store.saveSettings({ ...state.settings, selectedWebServer: 'openlitespeed', ports, startup: { ...state.settings.startup, serviceStartMode: 'manual', launchAtLogin: false } })
+  const fixtureHosts = path.join(profile, 'hosts-fixture')
+  await writeFile(fixtureHosts, '127.0.0.1 localhost\n')
+
+  const roots = {}
+  for (const [key, body] of [['bare', 'bare-domain-ok'], ['http', 'explicit-http-ok'], ['https', 'explicit-https-ok'], ['upper', 'normalized-uppercase-ok']]) {
+    roots[key] = path.join(projects, key)
+    await mkdir(roots[key])
+    await writeFile(path.join(roots[key], 'index.html'), body)
+  }
+  roots.wp = path.join(projects, 'wordpress')
+  await mkdir(path.join(roots.wp, 'wp-includes'), { recursive: true })
+  await writeFile(path.join(roots.wp, 'wp-includes', 'version.php'), '<?php $wp_version = "test";')
+  await writeFile(path.join(roots.wp, 'index.php'), '<?php header("Content-Type: text/plain"); echo "wordpress-fixture-ok";')
+  roots.laravel = path.join(projects, 'laravel')
+  await mkdir(path.join(roots.laravel, 'public'), { recursive: true })
+  await mkdir(path.join(roots.laravel, 'vendor'), { recursive: true })
+  await writeFile(path.join(roots.laravel, 'artisan'), '#!/usr/bin/env php\n')
+  await writeFile(path.join(roots.laravel, 'vendor', 'autoload.php'), '<?php // synthetic Laravel fixture\n')
+  await writeFile(path.join(roots.laravel, 'public', 'index.php'), '<?php header("Content-Type: text/plain"); echo "laravel-fixture-ok";')
+
+  await import('../dist-electron/main.js')
+  const { applicationSession } = await import('../dist-electron/main.js')
+  assert.equal(applicationSession().hasSingleInstanceLock, true, 'isolated Electron profile owns the application instance lock')
+  if (!applicationSession().window) await applicationSession().open()
+  for (let attempt = 0; attempt < 200 && !applicationSession().window; attempt++) await sleep(50)
+  mainWindow = applicationSession().window
+  runtime = applicationSession().runtime
+  assert.ok(mainWindow, 'Vhostra Electron window opened in the isolated profile')
+  Object.defineProperty(applicationSession().hosts, 'hostsPath', { value: fixtureHosts, configurable: true })
+  Object.defineProperty(applicationSession().hosts, 'localFixture', { value: true, configurable: true })
+  const evaluate = code => mainWindow.webContents.executeJavaScript(code)
+  const waitFor = async expression => {
+    const until = Date.now() + 20000
+    while (!await evaluate(expression)) { if (Date.now() > until) throw new Error(`Timed out waiting for ${expression}`); await sleep(80) }
+  }
+  const nav = name => evaluate(`(()=>{const button=[...document.querySelectorAll('nav button')].find(item=>item.textContent.trim()===${JSON.stringify(name)});if(!button)throw Error('Missing nav '+${JSON.stringify(name)});button.click()})()`)
+  const click = label => evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent.trim()===${JSON.stringify(label)});if(!button)throw Error('Missing button '+${JSON.stringify(label)});button.click()})()`)
+  const fillSiteForm = async ({ name, url, root }) => {
+    if (!await evaluate("document.querySelector('form')?.textContent.includes('Save site') === true")) await click('Add site')
+    await waitFor("document.querySelector('form')?.textContent.includes('Save site')")
+    await evaluate(`(()=>{const form=document.querySelector('form');const fields=form.querySelectorAll('input');const set=(input,value)=>{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};set(fields[0],${JSON.stringify(name)});set(fields[1],${JSON.stringify(url)});set(fields[3],${JSON.stringify(root)})})()`)
+    await click('Save site')
+    await waitFor(`document.body.textContent.includes(${JSON.stringify(name)}) || document.querySelector('#sites-result [role=alert]')?.textContent`)
+  }
+  await waitFor('document.body.textContent.includes("Dashboard")')
+  await nav('Sites')
+  await waitFor('document.body.textContent.includes("Sites")')
+
+  await fillSiteForm({ name: 'Bare domain UI regression', url: 'testsite.test', root: roots.bare })
+  state = await store.getState()
+  const bare = state.sites.find(site => site.name === 'Bare domain UI regression')
+  assert.equal(bare.url, 'http://testsite.test/')
+  const bareHost = state.virtualHosts.find(host => host.id === bare.vhostId)
+  assert.equal(bareHost.hostname, 'testsite.test')
+  assert.equal((await readFile(fixtureHosts, 'utf8')).includes('testsite.test'), true, 'the real Add Site IPC path adds the normalized hostname to the isolated hosts file')
+
+  await fillSiteForm({ name: 'Explicit HTTP', url: 'http://explicit-http.test', root: roots.http })
+  await fillSiteForm({ name: 'Explicit HTTPS', url: 'https://explicit-https.test', root: roots.https })
+  await fillSiteForm({ name: 'Uppercase and whitespace', url: '  UPPER.TEST  ', root: roots.upper })
+  await fillSiteForm({ name: 'WordPress fixture', url: 'wordpress-e2e.test', root: roots.wp })
+  await fillSiteForm({ name: 'Laravel fixture', url: 'laravel-e2e.test', root: roots.laravel })
+
+  const normalized = await store.getState()
+  const getSite = name => normalized.sites.find(site => site.name === name)
+  assert.equal(getSite('Explicit HTTP').url, 'http://explicit-http.test/')
+  assert.equal(getSite('Explicit HTTPS').url, 'https://explicit-https.test/')
+  assert.equal(getSite('Uppercase and whitespace').url, 'http://upper.test/')
+  assert.equal(normalized.virtualHosts.find(host => host.id === getSite('Explicit HTTPS').vhostId).https.enabled, true)
+  assert.equal(normalized.sites.find(site => site.name === 'Laravel fixture').framework, 'laravel')
+  assert.equal(normalized.virtualHosts.find(host => host.id === getSite('Laravel fixture').vhostId).runtimeDocumentRoot.endsWith('/public'), true)
+
+  const beforeInvalid = normalized.sites.length
+  await fillSiteForm({ name: 'Invalid domain', url: 'bad_domain.test', root: path.join(projects, 'missing-root') })
+  await waitFor('document.querySelector("#sites-result [role=alert]")?.textContent.includes("valid domain name")')
+  assert.equal((await store.getState()).sites.length, beforeInvalid, 'invalid domain was refused before any definition was written')
+  const invalidRoot = await stat(path.join(projects, 'missing-root')).catch(() => null)
+  assert.equal(invalidRoot, null, 'Vhostra did not create the invalid Site document root')
+
+  await fillSiteForm({ name: 'Duplicate domain', url: 'HTTP://TESTSITE.TEST/', root: roots.http })
+  await waitFor('document.querySelector("#sites-result [role=alert]")?.textContent.includes("already belongs")')
+  assert.equal((await store.getState()).sites.filter(site => new URL(site.url).hostname === 'testsite.test').length, 1)
+
+  const originalApply = runtime.applyConfiguration.bind(runtime)
+  runtime.applyConfiguration = async () => { throw new Error('isolated injected configuration failure') }
+  await fillSiteForm({ name: 'Recoverable runtime failure', url: 'recoverable-e2e.test', root: roots.http })
+  await waitFor('document.body.textContent.includes("runtime configuration requires retry")')
+  runtime.applyConfiguration = originalApply
+  assert.ok((await store.getState()).sites.some(site => site.name === 'Recoverable runtime failure'), 'the valid saved definition remains available for Repair after a runtime reload failure')
+
+  const beforeStart = JSON.stringify(await store.getState())
+  try { await runtime.start() } catch (error) {
+    const composeFile = path.join(profile, 'Vhostra', 'runtime', 'compose.yml')
+    try { console.error('Disposable runtime startup logs:', execFileSync('docker', ['compose', '-p', scope, '-f', composeFile, 'logs', '--tail=80'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).replace(/((?:PASSWORD|SECRET|TOKEN)=)[^\s]+/gi, '$1[redacted]')) } catch (logError) { console.error('Could not read disposable runtime startup logs:', logError) }
+    throw error
+  }
+  const probe = async (hostname, expected, scheme = 'http') => {
+    const response = await fetchSite(scheme === 'https' ? ports.https : ports.http, hostname, scheme)
+    assert.equal(response.status, 200, `${scheme} ${hostname}`)
+    assert.equal(response.headers['x-vhostra-site'], normalized.virtualHosts.find(host => host.hostname === hostname)?.id ?? (await store.getState()).virtualHosts.find(host => host.hostname === hostname)?.id, `${hostname} is routed to its Vhostra virtual host`)
+    assert.match(response.body, new RegExp(expected), `${hostname}: ${response.body}`)
+  }
+  const siteCases = [
+    ['testsite.test', 'bare-domain-ok'], ['explicit-http.test', 'explicit-http-ok'],
+    ['explicit-https.test', 'explicit-https-ok'], ['upper.test', 'normalized-uppercase-ok'],
+    ['wordpress-e2e.test', 'wordpress-fixture-ok'], ['laravel-e2e.test', 'laravel-fixture-ok'],
+  ]
+  for (const server of ['openlitespeed', 'apache', 'nginx']) {
+    state = await store.getState()
+    if (state.settings.selectedWebServer !== server) {
+      await mainWindow.webContents.executeJavaScript(`window.vhostra.saveSettings(${JSON.stringify({ ...state.settings, selectedWebServer: server })})`)
+      await waitFor(`window.vhostra.getState().then(state=>state.settings.selectedWebServer===${JSON.stringify(server)})`)
+    }
+    for (const [hostname, marker] of siteCases) await probe(hostname, marker)
+    await probe('explicit-https.test', 'explicit-https-ok', 'https')
+    console.log(`${server}: HTTP/HTTPS host routing and browser-relevant responses passed.`)
+  }
+
+  browserWindow = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: `vhostra-add-site-e2e-${process.pid}` } })
+  const browserSession = browserWindow.webContents.session
+  browserSession.webRequest.onBeforeSendHeaders({ urls: [`http://127.0.0.1:${ports.http}/*`] }, (details, callback) => callback({ requestHeaders: { ...details.requestHeaders, Host: 'testsite.test' } }))
+  await browserWindow.loadURL(`http://127.0.0.1:${ports.http}/`)
+  assert.match(await browserWindow.webContents.executeJavaScript('document.body.innerText'), /bare-domain-ok/, 'Chromium renders the Add Site domain through the selected web server')
+  assert.equal(JSON.parse(beforeStart).sites.length, (await store.getState()).sites.length)
+  console.log('PASS real Electron Add Site UI/IPC, isolated Docker runtime, three web servers, HTTP/HTTPS, static/PHP framework fixtures, duplicate/invalid rejection, and retryable runtime failure.')
+  passed = true
+} catch (error) {
+  console.error(error)
+} finally {
+  clearTimeout(deadline)
+  browserWindow?.destroy()
+  try { if (runtime) { await runtime.resetRuntime(false); runtime.dispose() } } catch (error) { console.error('Disposable Add Site Docker cleanup failed:', error); passed = false }
+  try { if (store) await (await import('../dist-electron/logs.js')).drainApplicationLogs() } catch {}
+  const after = dockerState()
+  try { assert.deepEqual(after, initialContainers, 'the existing Docker containers were not changed') } catch (error) { console.error(error); passed = false }
+  if (passed) { await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(projects, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) }
+  else console.error(`Disposable Electron profile retained for inspection: ${profile}; disposable project roots: ${projects}; scope: ${scope}`)
+  app.exit(passed ? 0 : 1)
+}

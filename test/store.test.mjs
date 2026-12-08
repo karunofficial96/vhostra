@@ -63,6 +63,35 @@ test('Add Site defaults bare local domains to HTTP and preserves explicit HTTPS 
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
+test('invalid Add Site input is rejected before a record or virtual-host file is created', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'vhostra-site-preflight-'))
+  const documentRoot = path.join(directory, 'project')
+  try {
+    await mkdir(documentRoot)
+    const store = new VhostraStore(path.join(directory, 'profile'))
+    await store.getState()
+    const before = (await readdir(store.layout.sites)).sort()
+    await assert.rejects(() => store.addSite({ name: 'Invalid site', documentRoot, url: 'file:///etc/passwd' }), /valid local domain|HTTP or HTTPS/)
+    assert.deepEqual((await readdir(store.layout.sites)).sort(), before)
+    assert.equal((await readdir(store.layout.logs)).includes('sites'), false)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('a post-record creation failure rolls back the new Site definition and leaves document-root files intact', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'vhostra-site-rollback-'))
+  const documentRoot = path.join(directory, 'project')
+  try {
+    await mkdir(documentRoot)
+    await writeFile(path.join(documentRoot, 'sentinel.txt'), 'user content')
+    const store = new VhostraStore(path.join(directory, 'profile'))
+    await store.getState()
+    store.writeLocalhostWelcome = async () => { throw new Error('injected welcome render failure') }
+    await assert.rejects(() => store.addSite({ name: 'Rollback site', documentRoot, url: 'rollback.test' }), /Site creation failed.*injected welcome render failure/)
+    assert.ok(!(await store.getState()).sites.some(site => site.name === 'Rollback site'))
+    assert.equal(await readFile(path.join(documentRoot, 'sentinel.txt'), 'utf8'), 'user content')
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
 test('legacy startup checkboxes migrate to one mode without losing other preferences', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'vhostra-startup-migration-'))
   try {
