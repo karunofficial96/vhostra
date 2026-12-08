@@ -38,10 +38,11 @@ jobs:
         run: npm test
       - name: Initialize Electron binary and enable its Chromium sandbox helper
         run: |
-          ./node_modules/.bin/electron --version
+          node node_modules/electron/install.js
           test -f node_modules/electron/dist/chrome-sandbox
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          test "$(stat -c '%U:%G %a' node_modules/electron/dist/chrome-sandbox)" = 'root:root 4755'
       - name: Run isolated Electron GUI acceptance harness
         run: xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
 
