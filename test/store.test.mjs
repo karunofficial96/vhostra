@@ -36,8 +36,31 @@ test('persists site definitions and preserves document-root files on removal', a
 
 test('only accepts credential-free HTTP(S) URLs for external site opening', () => {
   assert.doesNotThrow(() => VhostraStore.validateUrl('https://project.local:8443'))
+  assert.doesNotThrow(() => VhostraStore.validateUrl('example.test'))
   assert.throws(() => VhostraStore.validateUrl('file:///etc/passwd'))
   assert.throws(() => VhostraStore.validateUrl('https://user:secret@project.local'))
+  assert.throws(() => VhostraStore.validateUrl('https://http://project.test'))
+  assert.throws(() => VhostraStore.validateUrl('bad_domain.test'))
+})
+
+test('Add Site defaults bare local domains to HTTP and preserves explicit HTTPS with normalized duplicate checks', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'vhostra-site-url-'))
+  const documentRoot = path.join(directory, 'project')
+  try {
+    await mkdir(documentRoot)
+    const store = new VhostraStore(path.join(directory, 'profile'))
+    const httpState = await store.addSite({ name: 'HTTP site', documentRoot, url: ' Example.Test ' })
+    const httpSite = httpState.sites.find(site => site.name === 'HTTP site')
+    assert.equal(httpSite.url, 'http://example.test/')
+    assert.equal(httpState.virtualHosts.find(host => host.id === httpSite.vhostId).https.enabled, false)
+    await assert.rejects(() => store.addSite({ name: 'Duplicate', documentRoot, url: 'http://EXAMPLE.test' }), /already belongs/)
+
+    const httpsState = await store.addSite({ name: 'HTTPS site', documentRoot, url: 'HTTPS://Secure.Test' })
+    const httpsSite = httpsState.sites.find(site => site.name === 'HTTPS site')
+    assert.equal(httpsSite.url, 'https://secure.test/')
+    assert.equal(httpsState.virtualHosts.find(host => host.id === httpsSite.vhostId).https.enabled, true)
+    await assert.rejects(() => store.addSite({ name: 'Duplicate secure', documentRoot, url: 'https://secure.test/' }), /already belongs/)
+  } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
 test('legacy startup checkboxes migrate to one mode without losing other preferences', async () => {

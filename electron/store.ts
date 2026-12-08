@@ -3,6 +3,7 @@ import { fingerprint, siteDefinition, differences, type RestoreChoices } from '.
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, lstatSync, promises as fs, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
+import { isIP } from 'node:net'
 import { importedMetadata, type NativeImportPreview } from './config-import.js'
 
 export type WebServer = 'apache' | 'nginx' | 'openlitespeed'
@@ -229,6 +230,7 @@ export class VhostraStore {
   async saveSettings(settings: Settings) { const normalized = this.normalizeSettings(settings); this.validateSettings(normalized); await this.initialize(); await this.writeJson(this.layout.settings, normalized); await this.updateDefaultSiteUrls(normalized.ports.http); await this.invalidatePreviews(); await this.writeLocalhostWelcome(); return normalized }
   addSite(input: Pick<Site, 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[]; vhostId?: string }) { return this.serialize(() => this.addSiteRecord(input)) }
   private async addSiteRecord(input: Pick<Site, 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[]; vhostId?: string }) {
+    input = { ...input, url: VhostraStore.normalizeSiteUrl(input.url) }
     this.validateSiteInput(input); await this.assertExternalRoot(input.documentRoot); await this.initialize()
     await this.assertAvailableHostnames([new URL(input.url).hostname, ...(input.aliases ?? [])])
     if (input.vhostId && (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.vhostId) || (await this.getState()).virtualHosts.some(host => host.id === input.vhostId))) throw new Error('Invalid or already allocated Site log identifier.')
@@ -241,6 +243,7 @@ export class VhostraStore {
   }
   updateSite(input: Pick<Site, 'id' | 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[] }) { return this.serialize(() => this.updateSiteRecord(input)) }
   private async updateSiteRecord(input: Pick<Site, 'id' | 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[] }) {
+    input = { ...input, url: VhostraStore.normalizeSiteUrl(input.url) }
     const state = await this.getState(); const current = state.sites.find(site => site.id === input.id); if (!current) throw new Error('Site definition not found.')
     if (current.builtIn) throw new Error('The built-in localhost site is protected.'); this.validateSiteInput(input); await this.assertExternalRoot(input.documentRoot)
     const existingHost = state.virtualHosts.find(host => host.id === current.vhostId)
@@ -481,7 +484,7 @@ export class VhostraStore {
       if (localSite) saved = existing.virtualHosts.find(item => item.id === localSite.vhostId)!
       else {
         const added = await this.addSiteRecord({ name: incoming.name, documentRoot: incoming.documentRoot, url: incoming.url, framework: incoming.framework, aliases: host.aliases, vhostId: plans[host.hostname] ?? (/^[a-f0-9-]{36}$/i.test(host.id) ? host.id : undefined) })
-        const addedSite = added.sites.find(item => item.url === incoming.url)!
+        const addedSite = added.sites.find(item => new URL(item.url).hostname === host.hostname && item.documentRoot === incoming.documentRoot)!
         created.push(addedSite.id)
         saved = added.virtualHosts.find(item => item.id === addedSite.vhostId)!
       }
@@ -690,7 +693,17 @@ export class VhostraStore {
     if (normalized.some(alias => !hostname.test(alias) || alias === 'localhost')) throw new Error('Each server alias must be a valid hostname.')
     return normalized
   }
-  static validateUrl(value: string) { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) throw new Error('Only credential-free HTTP or HTTPS site URLs can be opened.') }
+  static normalizeSiteUrl(value: string) {
+    const input = value.trim()
+    if (!input || /^\/\//.test(input) || /^(?:https?:\/\/){2}/i.test(input) || /^[a-z][a-z0-9+.-]*:\/\//i.test(input) && !/^https?:\/\//i.test(input)) throw new Error('Enter a valid local domain, or a credential-free HTTP or HTTPS URL.')
+    const url = new URL(/^https?:\/\//i.test(input) ? input : `http://${input}`)
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) throw new Error('Only credential-free HTTP or HTTPS site URLs can be opened.')
+    const hostname = url.hostname.replace(/^\[|\]$/g, '')
+    const validHostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
+    if (!validHostname.test(hostname) && !isIP(hostname)) throw new Error('Enter a valid domain name, such as example.test.')
+    return url.href
+  }
+  static validateUrl(value: string) { VhostraStore.normalizeSiteUrl(value) }
   private validateUrl(value: string) { VhostraStore.validateUrl(value) }
 }
 
