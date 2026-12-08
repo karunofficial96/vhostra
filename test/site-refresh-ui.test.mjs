@@ -17,6 +17,14 @@ test('successful Add Site and Edit Site apply the authoritative IPC snapshot imm
   assert.match(app, /if \(busyRef\.current\) return; busyRef\.current = true/)
 })
 
+test('older asynchronous site-state reads cannot replace newer snapshots and site changes do not poll', () => {
+  const refresh = app.slice(app.indexOf('const refresh = async () =>'), app.indexOf('const refreshSiteData = async'))
+  assert.match(refresh, /const revision = \+\+stateRevision\.current/)
+  assert.match(refresh, /if \(revision === stateRevision\.current\) \{ setState\(next\)/)
+  assert.match(app, /const acceptState = \(next: VhostraState\) => \{ \+\+stateRevision\.current; setState\(next\)/)
+  assert.doesNotMatch(app, /setInterval\s*\(/)
+})
+
 test('Dashboard site count uses refreshed state and preview-card repair refreshes site data', () => {
   assert.match(app, /<SitesGrid sites=\{state\.sites\}/)
   assert.match(app, /refreshSiteData=\{refreshSiteData\}/)

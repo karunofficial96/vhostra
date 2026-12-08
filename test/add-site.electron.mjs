@@ -17,6 +17,7 @@ process.env.VHOSTRA_TEST_SCOPE = scope
 app.setName('Vhostra Add Site E2E')
 app.setPath('userData', profile)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const progress = message => process.stdout.write(`[gui-e2e] ${message}\n`)
 const availablePort = () => new Promise((resolve, reject) => {
   const server = net.createServer()
   server.once('error', reject)
@@ -40,7 +41,9 @@ const initialContainers = dockerState()
 let store, runtime, mainWindow, browserWindow, passed = false
 const deadline = setTimeout(() => app.exit(1), 12 * 60_000)
 try {
+  progress('starting isolated Electron profile')
   await app.whenReady()
+  progress('Electron ready')
   const { VhostraStore } = await import('../dist-electron/store.js')
   store = new VhostraStore(profile, path.resolve('dist-welcome'))
   let state = await store.getState()
@@ -76,6 +79,7 @@ try {
   mainWindow = applicationSession().window
   runtime = applicationSession().runtime
   assert.ok(mainWindow, 'Vhostra Electron window opened in the isolated profile')
+  progress('Vhostra window ready')
   Object.defineProperty(applicationSession().hosts, 'hostsPath', { value: fixtureHosts, configurable: true })
   Object.defineProperty(applicationSession().hosts, 'localFixture', { value: true, configurable: true })
   const evaluate = code => mainWindow.webContents.executeJavaScript(code)
@@ -122,6 +126,7 @@ try {
   await fillSiteForm({ name: 'Laravel fixture', url: 'laravel-e2e.test', root: roots.laravel })
   await submitSiteTwice({ name: 'Double submission fixture', url: 'double-submit-e2e.test', root: roots.http })
   assert.equal((await store.getState()).sites.filter(site => new URL(site.url).hostname === 'double-submit-e2e.test').length, 1, 'in-flight duplicate submission is ignored')
+  progress('Add Site, duplicate, invalid and Dashboard assertions passed')
 
   const normalized = await store.getState()
   await nav('Dashboard')
@@ -155,11 +160,13 @@ try {
   assert.ok((await store.getState()).sites.some(site => site.name === 'Recoverable runtime failure'), 'the valid saved definition remains available for Repair after a runtime reload failure')
 
   const beforeStart = JSON.stringify(await store.getState())
+  progress('starting isolated disposable Docker runtime')
   try { await runtime.start() } catch (error) {
     const composeFile = path.join(profile, 'Vhostra', 'runtime', 'compose.yml')
     try { console.error('Disposable runtime startup logs:', execFileSync('docker', ['compose', '-p', scope, '-f', composeFile, 'logs', '--tail=80'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).replace(/((?:PASSWORD|SECRET|TOKEN)=)[^\s]+/gi, '$1[redacted]')) } catch (logError) { console.error('Could not read disposable runtime startup logs:', logError) }
     throw error
   }
+  progress('disposable Docker runtime started')
   const probe = async (hostname, expected, scheme = 'http') => {
     const response = await fetchSite(scheme === 'https' ? ports.https : ports.http, hostname, scheme)
     assert.equal(response.status, 200, `${scheme} ${hostname}`)
@@ -181,6 +188,7 @@ try {
     await probe('explicit-https.test', 'explicit-https-ok', 'https')
     console.log(`${server}: HTTP/HTTPS host routing and browser-relevant responses passed.`)
   }
+  progress('all three server routing checks passed')
   const rendererLoadCount = { value: 0 }
   mainWindow.webContents.on('did-start-loading', () => { rendererLoadCount.value++ })
 
@@ -189,6 +197,7 @@ try {
   browserSession.webRequest.onBeforeSendHeaders({ urls: [`http://127.0.0.1:${ports.http}/*`] }, (details, callback) => callback({ requestHeaders: { ...details.requestHeaders, Host: 'testsite.test' } }))
   await browserWindow.loadURL(`http://127.0.0.1:${ports.http}/`)
   assert.match(await browserWindow.webContents.executeJavaScript('document.body.innerText'), /bare-domain-ok/, 'Chromium renders the Add Site domain through the selected web server')
+  progress('Chromium rendered a locally routed website')
 
   const editedName = 'Bare domain edited in UI'
   await evaluate(`(()=>{const button=document.querySelector('[aria-label="Edit Bare domain UI regression"]');if(!button)throw Error('Missing Edit action');button.click()})()`)
@@ -196,6 +205,7 @@ try {
   await evaluate(`(()=>{const input=document.querySelector('form input');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(input,${JSON.stringify(editedName)});input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('form button[type=submit]').click()})()`)
   await waitFor(`[...document.querySelectorAll('p')].some(item=>item.textContent.trim()===${JSON.stringify(editedName)})`)
   assert.equal((await store.getState()).sites.some(site => site.name === editedName), true, 'Edit Site updates authoritative state and the visible list immediately')
+  progress('Edit Site refreshed UI state')
 
   await evaluate(`(()=>{const section=document.querySelector('section[aria-label="Local HTTPS"]');const checkbox=section?.querySelector('input[type=checkbox]');if(!checkbox)throw Error('Missing HTTPS control');if(checkbox.checked)checkbox.click()})()`)
   await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===false)`)
@@ -206,12 +216,14 @@ try {
   await evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent.trim()==='Renew certificate');if(!button)throw Error('Missing Renew certificate action');button.click()})()`)
   await waitFor("[...document.querySelectorAll('[role=status]')].some(item=>item.textContent.includes('Local certificate renewed and validated.'))")
   assert.match(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"]').textContent`), /Device trust:/, 'certificate trust status is rendered after renewal')
+  progress('HTTPS toggles and renewal refreshed UI state')
 
   await evaluate('window.confirm = () => true')
   await evaluate(`(()=>{const button=document.querySelector('[aria-label="Remove Explicit HTTP"]');if(!button)throw Error('Missing Remove action');button.click()})()`)
   await waitFor(`!document.querySelector('[aria-label="Edit Explicit HTTP"]')`)
   assert.equal((await store.getState()).sites.some(site => site.name === 'Explicit HTTP'), false, 'Remove Site updates authoritative state and the visible list immediately')
   assert.equal(await evaluate(`document.querySelector('#sites-result [role=status]')?.textContent.includes('Site removed successfully.')`), true, 'successful removal displays completion feedback')
+  progress('Remove Site refreshed UI state')
 
   const repairCount = await evaluate(`[...document.querySelectorAll('button')].filter(item=>item.textContent.trim()==='Repair Site').length`)
   assert.ok(repairCount > 0, 'Repair Site actions remain available in the UI')
@@ -219,6 +231,7 @@ try {
   await evaluate(`(()=>[...document.querySelectorAll('button')].find(item=>item.textContent.trim()==='Repair Site').click())()`)
   await waitFor(`document.querySelector('#sites-result [role=status]')?.textContent.length > 0 && document.querySelector('#sites-result [role=status]').textContent !== ${JSON.stringify(priorNotice)}`)
   assert.ok((await store.getState()).sites.some(site => site.name === editedName), 'repair refresh retains the authoritative site state')
+  progress('Repair Site refreshed UI state')
 
   await nav('Dashboard')
   const expectedCount = (await store.getState()).sites.length
