@@ -64,6 +64,11 @@ try {
   await runtime.deleteDatabase('migration_probe')
   assert.ok(!(await runtime.listDatabases()).includes('migration_probe'))
   console.log('Live database operations, phpMyAdmin authentication, Supervisor actions, and migration, database preservation, final health rollback, and original runtime recovery passed.')
+} catch (error) {
+  // Preserve only synthetic-project diagnostics before the finally block removes
+  // this test's containers. This test is opt-in and never targets the live app.
+  try { console.error(execFileSync('docker', ['logs', '--tail', '100', `${scope}-runtime-1`], { encoding: 'utf8' })) } catch {}
+  throw error
 } finally {
   runtime.dispose()
   try { await cleanup() } finally {
