@@ -35,7 +35,11 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Run production build and complete automated test suite
+        if: inputs.gui_only != true
         run: npm test
+      - name: Build application for focused GUI regression
+        if: inputs.gui_only == true
+        run: npm run build
       - name: Initialize Electron binary and enable its Chromium sandbox helper
         run: |
           node node_modules/electron/install.js
