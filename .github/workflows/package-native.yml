@@ -36,14 +36,12 @@ jobs:
       - run: npm ci
       - name: Run production build and complete automated test suite
         run: npm test
-      - name: Enable Electron's Chromium sandbox helper
+      - name: Initialize Electron binary and enable its Chromium sandbox helper
         run: |
-          if [[ -f node_modules/electron/dist/chrome-sandbox ]]; then
-            sudo chown root:root node_modules/electron/dist/chrome-sandbox
-            sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
-          else
-            echo 'Electron has no SUID helper in this build; Chromium will use its default namespace sandbox.'
-          fi
+          ./node_modules/.bin/electron --version
+          test -f node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
       - name: Run isolated Electron GUI acceptance harness
         run: xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
 
