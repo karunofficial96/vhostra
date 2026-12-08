@@ -2890,7 +2890,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         if (!secret) throw new Error("Missing local MariaDB initialization secret.");
         await writeIfMissing(path.join(this.databaseRoot, "root-password"), secret, { mode: 0o600 });
         const identity = createHash("sha256").update(series);
-        for (const name of ["Dockerfile", "dnf.conf", "entrypoint.sh", "logrotate.conf"]) identity.update(await fs.readFile(path.join(this.databaseRoot, "image", name)));
+        for (const name of ["Dockerfile", "dnf.conf", "entrypoint.sh", "logrotate.conf", "zz-vhostra-client.cnf"]) identity.update(await fs.readFile(path.join(this.databaseRoot, "image", name)));
         const imageName = `vhostra-mariadb:build-${identity.digest("hex").slice(0, 24)}`;
         const name = this.scope === projectName ? "vhostra-mariadb" : `${this.scope}-mariadb`;
         const databasePorts = exposePort ? `\n      - ${q(`127.0.0.1:${state.settings.ports.mariadb}:3306`)}` : " []";

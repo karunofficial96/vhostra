@@ -10,6 +10,7 @@ test('MariaDB image uses pinned AlmaLinux 10 and signed official 11.8 RPMs on EL
   const dockerfile = await readFile('runtime-image/mariadb/Dockerfile', 'utf8')
   const dnf = await readFile('runtime-image/mariadb/dnf.conf', 'utf8')
   const entrypoint = await readFile('runtime-image/mariadb/entrypoint.sh', 'utf8')
+  const clientConfig = await readFile('runtime-image/mariadb/zz-vhostra-client.cnf', 'utf8')
   assert.match(dockerfile, /FROM almalinux\/10-minimal:10\.3@sha256:/)
   assert.match(dockerfile, /rpm\.mariadb\.org\/%s\/rhel\/10\/\$basearch/)
   assert.match(dockerfile, /MariaDB-server-\$\{MARIADB_PACKAGE_VERSION\}/)
@@ -24,6 +25,9 @@ test('MariaDB image uses pinned AlmaLinux 10 and signed official 11.8 RPMs on EL
   assert.match(dnf, /gpgcheck=True/)
   assert.match(entrypoint, /\.vhostra-almalinux10/)
   assert.match(entrypoint, /mariadb-install-db/)
+  assert.match(dockerfile, /COPY zz-vhostra-client\.cnf \/etc\/my\.cnf\.d\/zz-vhostra-client\.cnf/)
+  assert.match(clientConfig, /^\[client\]\nsocket=\/run\/mysqld\/mysqld\.sock\s*$/)
+  assert.match(await readFile('electron/runtime.ts', 'utf8'), /"zz-vhostra-client\.cnf"\]\) identity\.update/)
 })
 
 test('MariaDB Compose uses Alma config path, private network, and a validated active data path', async () => {
@@ -42,6 +46,34 @@ test('MariaDB Compose uses Alma config path, private network, and a validated ac
     assert.match(compose, /database-os: "almalinux10"/)
     assert.match(compose, /internal: true/)
     assert.equal(runtime.databaseDataPath, active)
+  } finally {
+    runtime.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy Ubuntu MariaDB config remains intact while the AlmaLinux image pins its client socket', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-alma-db-legacy-client-socket-'))
+  const store = new VhostraStore(path.join(root, 'profile'))
+  const state = await store.getState()
+  const runtime = new DockerRuntimeController(store.layout, () => store.getState())
+  const legacyConfig = [
+    '[mariadb]',
+    'skip-name-resolve',
+    'max_connections=50',
+    'performance_schema=OFF',
+    '',
+  ].join('\n')
+  try {
+    await mkdir(store.layout.runtime.mariaDb, { recursive: true })
+    await writeFile(path.join(store.layout.runtime.mariaDb, 'vhostra.cnf'), legacyConfig, { mode: 0o600 })
+    await runtime.prepareDatabase(state)
+    assert.equal(await readFile(path.join(store.layout.runtime.mariaDb, 'vhostra.cnf'), 'utf8'), legacyConfig,
+      'pre-migration configuration is not rewritten')
+    const imageConfig = await readFile('runtime-image/mariadb/zz-vhostra-client.cnf', 'utf8')
+    assert.match(imageConfig, /^\[client\]\nsocket=\/run\/mysqld\/mysqld\.sock\s*$/)
+    assert.match(await readFile(path.join(store.layout.runtime.mariaDb, 'image', 'Dockerfile'), 'utf8'),
+      /COPY zz-vhostra-client\.cnf \/etc\/my\.cnf\.d\/zz-vhostra-client\.cnf/)
   } finally {
     runtime.dispose()
     await rm(root, { recursive: true, force: true })

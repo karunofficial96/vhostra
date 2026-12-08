@@ -30,6 +30,7 @@ RUN microdnf install -y dnf dnf-plugins-core curl ca-certificates gnupg2 rpm \
 
 COPY entrypoint.sh /usr/local/bin/vhostra-mariadb
 COPY logrotate.conf /etc/vhostra-logrotate.conf
+COPY zz-vhostra-client.cnf /etc/my.cnf.d/zz-vhostra-client.cnf
 RUN chmod 0755 /usr/local/bin/vhostra-mariadb
 LABEL com.vhostra.database-os="almalinux10"
 USER root
