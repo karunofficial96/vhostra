@@ -8,6 +8,7 @@ import {
     createReadStream,
     createWriteStream,
     existsSync,
+    readFileSync,
     watch,
     type FSWatcher,
 } from "node:fs";
@@ -19,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { checkDocker, dockerMessage as prerequisiteMessage, resolveDockerExecutable, type DockerCheck } from './docker-prerequisite.js';
 import type { AppState, PhpVersion, StoreLayout, WebServer } from "./store.js";
+import { siteCommandOwner, validateSiteCommand } from './site-command.js';
 
 export type RuntimeState =
     | "unavailable"
@@ -74,6 +76,7 @@ let progressSequence = Date.now();
 const actionLabel = (action: string) => ({ start: "Starting", stop: "Stopping", restart: "Restarting", install: "Installing", enable: "Enabling", disable: "Disabling", remove: "Removing" }[action] ?? action);
 const projectName = "vhostra";
 const managedLabel = "com.vhostra.managed=true";
+const almaLinuxImage = "almalinux/10-minimal:10.3@sha256:37494fde965664316a6ce8579baec3bd9830ce150278ac1d39a94a06fbd35243";
 const requiredHostPorts = (state: AppState) => [
     state.settings.ports.http,
     state.settings.ports.phpMyAdmin,
@@ -128,6 +131,8 @@ export class DockerRuntimeController {
         private readonly updateWelcome?: (message: string) => Promise<void>,
         private readonly scope = projectName,
         private readonly databaseOwner?: DockerRuntimeController,
+        private readonly databaseSeries?: string,
+        private readonly confirmAlmaMigration?: () => Promise<boolean>,
     ) {
         if (!/^[a-z0-9][a-z0-9_-]*$/.test(scope))
             throw new Error("Invalid Vhostra runtime project scope.");
@@ -161,6 +166,59 @@ export class DockerRuntimeController {
         ]);
         const expected = openLiteSpeedSiteConfig(host.builtIn ? { ...host, indexFiles: ['index.html'] } : host, runtimeDocumentRoot(host));
         return legacyOlsRouteMatches(main, config, expected, host, target);
+    }
+
+    /** Runs one explicitly submitted shell command in a disposable, non-root
+     * container with exactly one Site mounted. It joins only this Vhostra
+     * runtime network and its private MariaDB network; it never uses the
+     * long-running runtime container, which has every Site mounted. */
+    async runSiteCommand(siteId: string, input: unknown) {
+        const command = validateSiteCommand(input);
+        if (!/^[a-f0-9-]{36}$/i.test(siteId)) throw new Error('Choose a valid Site before opening its command line.');
+        const state = await this.getState();
+        const site = state.sites.find(item => item.id === siteId);
+        if (!site || site.builtIn) throw new Error('The selected Site does not have an isolated document root.');
+        const root = await fs.realpath(site.documentRoot);
+        const owner = await siteCommandOwner(root);
+        if (owner.uid === 0) throw new Error('The Site is owned by root. Vhostra will not run its command line as root.');
+        if (!existsSync(this.composeFile)) throw new Error('Start Vhostra Services before using the Site command line.');
+        const prerequisite = await this.checkPrerequisite();
+        if (prerequisite.state !== 'ready') throw new Error(prerequisiteMessage(prerequisite));
+
+        const compose = await fs.readFile(this.composeFile, 'utf8');
+        const image = compose.match(/^\s{4}image:\s*["']?(vhostra-runtime:build-[a-f0-9]{24})["']?\s*$/m)?.[1];
+        if (!image) throw new Error('The active Vhostra runtime image could not be identified safely.');
+        const inspected = JSON.parse(await this.docker(['image', 'inspect', image])) as Array<{ Config?: { Labels?: Record<string, string> } }>;
+        if (inspected[0]?.Config?.Labels?.['com.vhostra.managed'] !== 'true' || inspected[0]?.Config?.Labels?.['com.vhostra.purpose'] !== 'runtime-image')
+            throw new Error('The selected Docker image is not a verified Vhostra runtime image.');
+
+        const name = `vhostra-cli-${randomBytes(8).toString('hex')}`;
+        const php = state.settings.selectedPhpVersion.replace('.', '');
+        const run = await this.docker([
+            'run', '--detach', '--rm', '--name', name,
+            '--network', `${this.scope}-network`,
+            '--mount', `type=bind,source=${root},target=/workspace`,
+            '--workdir', '/workspace', '--user', `${owner.uid}:${owner.gid}`,
+            '--env', `VHOSTRA_LSPHP_VERSION=${php}`,
+            '--env', 'HOME=/tmp/home',
+            '--label', managedLabel, '--label', 'com.vhostra.purpose=site-cli',
+            '--cpus', '2', '--memory', '1g', '--pids-limit', '128',
+            '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL',
+            '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,size=96m',
+            '--entrypoint', '/usr/local/bin/vhostra-site-cli', image, '/bin/sh', '-c', 'while :; do sleep 60; done',
+        ]);
+        if (!run.trim()) throw new Error('The isolated Site command container could not start.');
+        try {
+            await this.docker(['network', 'connect', this.databaseNetwork, name]);
+            const result = await executeCapture(this.dockerCommand(), [
+                'exec', '-i', '--env', `PHP_INI_SCAN_DIR=/etc/opt/remi/php${php}/php.d:/tmp/vhostra-php.d`,
+                '--user', `${owner.uid}:${owner.gid}`, '--workdir', '/workspace', name,
+                '/bin/bash', '-lc', command,
+            ], 10 * 60_000, 96 * 1024);
+            return { exitCode: result.exitCode, output: redactProgress([result.stdout, result.stderr].filter(Boolean).join('\n').trim()) };
+        } finally {
+            await this.docker(['rm', '-f', name]).catch(() => undefined);
+        }
     }
 
     async resourceUsage() {
@@ -245,6 +303,14 @@ export class DockerRuntimeController {
         }
     }
     async start(includeDatabase = true) {
+        // A stopped installed profile still needs explicit consent and backup
+        // before replacing a legacy runtime with the AlmaLinux image.
+        if (includeDatabase && existsSync(this.composeFile) &&
+            (await this.checkPrerequisite()).state === "ready") {
+            await this.prepareDatabase(await this.getState());
+            if (await this.needsAlmaMigration() || await this.databaseNeedsAlmaMigration())
+                return this.restart(false);
+        }
         return this.runExclusive(
             "starting",
             "Preparing Vhostra runtime…",
@@ -368,9 +434,11 @@ export class DockerRuntimeController {
         this.markRestarting('web');
         try {
             const state = await this.getState();
+            await this.prepareDatabase(state);
+            const databaseMigration = await this.databaseNeedsAlmaMigration();
             if (state.settings.optionalServices.redis) this.markRestarting('redis');
             if (state.settings.optionalServices.memcached) this.markRestarting('memcached');
-            await this.controlManagedService("mariadb", "restart");
+            if (!databaseMigration) await this.controlManagedService("mariadb", "restart");
             return await this.restart();
         }
         finally {
@@ -379,7 +447,8 @@ export class DockerRuntimeController {
         }
     }
     async restart(preserveStopped = false) {
-        const restoreStopped = preserveStopped && this.snapshot.state !== "running";
+        const requestedFromRunning = this.snapshot.state === "running";
+        const restoreStopped = preserveStopped && !requestedFromRunning;
         return this.runExclusive(
             "stopping",
             "Restarting Vhostra services…",
@@ -393,53 +462,86 @@ export class DockerRuntimeController {
                 });
                 await this.requireDocker();
                 const state = await this.getState();
+                let previous: AppState | null = null;
+                try { previous = JSON.parse(await fs.readFile(path.join(this.runtimeRoot, "healthy-state.json"), "utf8")) as AppState; }
+                catch { /* legacy profile has no verified prior state */ }
+                const previousImage = (await this.compose(["images", "--quiet", "runtime"])).trim().split("\n")[0];
+                const runtimeMigration = Boolean(previousImage && !(await this.isAlmaRuntimeImage(previousImage)));
+                let sourceRuntimeWasRunning = requestedFromRunning;
+                if (runtimeMigration) {
+                    if (!previous) throw new Error("The installed runtime has no verified configuration snapshot. Create a Vhostra recovery backup before migrating it to AlmaLinux.");
+                    const runningRuntimeIds = (await this.compose(["ps", "--quiet", "runtime"], true)).trim().split(/\s+/).filter(Boolean);
+                    if (runningRuntimeIds.length > 1) throw new Error("Vhostra found multiple running runtime containers and stopped the migration before changing the existing environment.");
+                    sourceRuntimeWasRunning = runningRuntimeIds.length === 1;
+                    if (process.arch === "x64") await this.requireX86V3();
+                }
                 if (state.settings.optionalServices.redis && !this.startingServices.has('redis') && !this.stoppingServices.has('redis')) this.markRestarting('redis');
                 if (state.settings.optionalServices.memcached && !this.startingServices.has('memcached') && !this.stoppingServices.has('memcached')) this.markRestarting('memcached');
                 await this.prepareDatabase(state);
+                const databaseMigration = await this.databaseNeedsAlmaMigration();
+                if (databaseMigration && (!previous || !previousImage))
+                    throw new Error("MariaDB migration requires Vhostra's verified prior runtime snapshot and retained original database image. No database data was changed.");
+                if (runtimeMigration || databaseMigration) {
+                    if (!this.confirmAlmaMigration || !(await this.confirmAlmaMigration()))
+                        throw new Error("AlmaLinux migration was canceled. The installed runtime, MariaDB container, and database files were left unchanged.");
+                    if (!runtimeMigration) {
+                        const runningRuntimeIds = (await this.compose(["ps", "--quiet", "runtime"], true)).trim().split(/\s+/).filter(Boolean);
+                        if (runningRuntimeIds.length > 1) throw new Error("Vhostra found multiple running runtime containers and stopped before database migration.");
+                        sourceRuntimeWasRunning = runningRuntimeIds.length === 1;
+                    }
+                }
+                let databaseWasRunning = true;
+                if (databaseMigration) {
+                    const sourceIds = await this.databaseContainerIds(true);
+                    if (sourceIds.length !== 1) throw new Error("MariaDB migration requires exactly one retained source database container.");
+                    const [sourceRow] = JSON.parse(await this.docker(["inspect", sourceIds[0]]));
+                    databaseWasRunning = Boolean(sourceRow.State?.Running);
+                    if (!databaseWasRunning) {
+                        await this.docker(["start", sourceIds[0]]);
+                        await this.waitForDatabase();
+                    }
+                }
                 if (!(await this.databaseContainerIds(true)).length) await this.startDatabase();
                 await this.ensurePortsAvailable(requiredHostPorts(state), true);
                 await this.checkOptionalHttpsPort(true);
-                let previous: AppState | null = null;
-                try {
-                    previous = JSON.parse(
-                        await fs.readFile(
-                            path.join(this.runtimeRoot, "healthy-state.json"),
-                            "utf8",
-                        ),
-                    ) as AppState;
-                } catch {
-                    /* legacy runtime: first successful replacement establishes the snapshot */
-                }
-                const previousImage = (
-                    await this.compose(["images", "--quiet", "runtime"])
-                )
-                    .trim()
-                    .split("\n")[0];
+                let sourceRuntimeStopped = false;
+                let redisDataDirectory: string | null = null;
+                if (runtimeMigration || databaseMigration) await this.checkMigrationDiskSpace(state);
                 const recoveryTag = `vhostra-runtime:recovery-${randomBytes(8).toString("hex")}`;
                 const backup = await fs.mkdtemp(
                     path.join(this.layout.backups, "runtime-recovery-"),
                 );
                 await fs.writeFile(path.join(backup, "recovery.json"), JSON.stringify({ owner: "vhostra", state: "active", image: previousImage,
-                    recoveryTag, createdAt: new Date().toISOString(), source: this.runtimeRoot }), { mode: 0o600 });
+                    recoveryTag, createdAt: new Date().toISOString(), source: this.runtimeRoot, migration: runtimeMigration ? "almalinux-10" : undefined }), { mode: 0o600 });
                 if (previousImage) await this.docker(["tag", previousImage, recoveryTag]);
-                const candidateScope = `${this.scope}-candidate-${randomBytes(4).toString("hex")}`;
+                    const candidateScope = `${this.scope}-candidate-${randomBytes(4).toString("hex")}`;
                 let candidate: DockerRuntimeController | null = null;
                 let candidateLineCount = 0;
                 let recoveredOrPromoted = false;
                 let candidateRemoved = true;
+                let promotionStarted = false;
+                let migrationCompleted = false;
+                let candidateDatabaseDataPath: string | null = null;
                 try {
+                    if (runtimeMigration || databaseMigration) {
+                        if (sourceRuntimeWasRunning) {
+                            sourceRuntimeStopped = true;
+                            await this.compose(["stop", "runtime"]);
+                        }
+                        if (runtimeMigration && previous) redisDataDirectory = await this.preserveRedisDataForMigration();
+                    }
                     await fs.cp(
                         this.runtimeRoot,
                         path.join(backup, "runtime"),
                         { recursive: true, verbatimSymlinks: true, filter: source => path.resolve(source) !== path.resolve(this.layout.runtime.mariaDb) },
                     );
                     await fs.cp(this.layout.configuration.generated, path.join(backup, "generated"), { recursive: true, verbatimSymlinks: true });
-                    if (
-                        previous &&
+                if (
+                        previous && previousImage && (runtimeMigration || databaseMigration ||
                         (previous.settings.selectedWebServer !==
                             state.settings.selectedWebServer ||
                             previous.settings.selectedPhpVersion !==
-                                state.settings.selectedPhpVersion)
+                                state.settings.selectedPhpVersion))
                     ) {
                         this.set({
                             state: "starting",
@@ -470,6 +572,12 @@ export class DockerRuntimeController {
                                     path.join(backup, "candidate", key),
                                 ]),
                             ) as unknown as StoreLayout["runtime"],
+                            persistentData: {
+                                ...this.layout.persistentData,
+                                mariaDb: databaseMigration
+                                    ? (candidateDatabaseDataPath = path.join(this.layout.root, "data", `mariadb-alma10-${randomBytes(8).toString("hex")}`))
+                                    : path.join(backup, "candidate-database-data"),
+                            },
                             configuration: {
                                 ...this.layout.configuration,
                                 generated: path.join(
@@ -479,9 +587,37 @@ export class DockerRuntimeController {
                             },
                             logs: path.join(backup, "candidate-logs"),
                         };
-                        await fs.cp(this.layout.sites, candidateLayout.sites, {
-                            recursive: true,
-                        });
+                        for (const key of ["apache", "nginx", "openLiteSpeed", "php", "redis", "memcached"] as const)
+                            await fs.cp(this.layout.runtime[key], candidateLayout.runtime[key], { recursive: true, force: true });
+                        if (redisDataDirectory && redisDataDirectory !== "/var/lib/redis")
+                            await this.remapRedisDataDirectory(path.join(candidateLayout.runtime.redis, "redis.conf"));
+                        await fs.cp(this.layout.sites, candidateLayout.sites, { recursive: true, dereference: true, preserveTimestamps: true });
+                        const candidateSites = await Promise.all(state.sites.map(async site => {
+                            const root = site.builtIn
+                                ? path.join(candidateLayout.sites, path.relative(this.layout.sites, site.documentRoot))
+                                : path.join(backup, "candidate-external-sites", site.vhostId);
+                            if (!site.builtIn) await fs.cp(await fs.realpath(site.documentRoot), root, { recursive: true, dereference: true, preserveTimestamps: true });
+                            return { ...site, documentRoot: root, ...(site.configuration ? { configuration: { ...site.configuration, documentRoot: root } } : {}) };
+                        }));
+                        const databaseMetadata = await this.backupDatabaseMetadata();
+                        const expectedDatabaseList = await this.databaseNamesForRecovery();
+                        const expectedTableList = await this.databaseTablesForRecovery();
+                        const databaseDump = path.join(backup, "candidate-database.sql");
+                        if (databaseMigration) await this.freezeDatabaseForMigration(databaseWasRunning);
+                        const databaseIntegrity = await this.createConsistentDatabaseDump(databaseDump);
+                        const databaseAccounts = await this.backupAccounts();
+                        await fs.writeFile(path.join(backup, "candidate-database.integrity.json"), JSON.stringify({ ...databaseMetadata, ...databaseIntegrity, accounts: databaseAccounts }), { mode: 0o600 });
+                        if (await sha256File(databaseDump) !== databaseIntegrity.sha256)
+                            throw new Error("Local MariaDB recovery backup integrity check failed.");
+                        if (databaseMigration) {
+                            await this.databaseCompose(["stop", "mariadb"]);
+                        }
+                        await fs.mkdir(candidateLayout.runtime.mariaDb, { recursive: true, mode: 0o700 });
+                        for (const file of ["secrets.env", "root-password", "vhostra.cnf"]) {
+                            const source = path.join(this.databaseRoot, file);
+                            await fs.copyFile(source, path.join(candidateLayout.runtime.mariaDb, file));
+                            await fs.chmod(path.join(candidateLayout.runtime.mariaDb, file), file === "vhostra.cnf" ? 0o600 : 0o600);
+                        }
                         const http = await this.findAvailablePort(30000);
                         const phpMyAdmin = await this.findAvailablePort(http);
                         const mariadb =
@@ -489,6 +625,12 @@ export class DockerRuntimeController {
                         const https = await this.findAvailablePort(mariadb);
                         const candidateState: AppState = {
                             ...state,
+                            sites: candidateSites,
+                            virtualHosts: state.virtualHosts.map(host => {
+                                const site = candidateSites.find(entry => entry.vhostId === host.id);
+                                if (!site) throw new Error(`Candidate copy is missing the site for ${host.hostname}.`);
+                                return { ...host, documentRoot: site.documentRoot };
+                            }),
                             settings: {
                                 ...state.settings,
                                 ports: {
@@ -506,8 +648,11 @@ export class DockerRuntimeController {
                             async () => candidateState,
                             undefined,
                             candidateScope,
-                            this,
+                            undefined,
+                            databaseMetadata.version.match(/^(\d+\.\d+)\./)?.[1],
                         );
+                        if (candidate.databaseNetwork === this.databaseNetwork)
+                            throw new Error("Candidate MariaDB network was not isolated from the working database.");
                         candidate.subscribe(() => {
                             const next = candidate!.current().progress;
                             if (next) {
@@ -517,19 +662,45 @@ export class DockerRuntimeController {
                                 for (const line of lines.slice(Math.max(0, lines.length - (next.total - seen)))) this.appendProgress(`Candidate: ${line}`);
                             }
                         });
-                        await candidate.start();
+                        await candidate.generate(candidateState);
+                        await candidate.prepareDatabase(candidateState, false);
+                        await candidate.startDatabase();
+                        await executeWithInput(candidate.dockerCommand(), candidate.databaseComposeArguments(["exec", "-T", "mariadb", "mariadb", "-uroot"]), databaseDump);
+                        await candidate.restoreBackupAccounts(databaseAccounts, false);
+                        const candidateAccounts = await candidate.backupAccounts();
+                        if (JSON.stringify(databaseAccounts) !== JSON.stringify(candidateAccounts))
+                            throw new Error("Restored candidate MariaDB users, roles, or grants do not match the source inventory.");
+                        const actualDatabaseList = await candidate.databaseNamesForRecovery();
+                        const actualTableList = await candidate.databaseTablesForRecovery();
+                        if (JSON.stringify(expectedDatabaseList) !== JSON.stringify(actualDatabaseList) || JSON.stringify(expectedTableList) !== JSON.stringify(actualTableList))
+                            throw new Error("Restored candidate database inventory does not match the source recovery backup.");
+                        await candidate.databaseCompose(["exec", "-T", "mariadb", "mariadb-check", "--check", "--all-databases"]);
+                        await candidate.start(false);
                         await candidate.compose(["stop", "runtime"]);
                         await candidate.compose(["down"]);
+                        await candidate.databaseCompose(["down"]);
                         candidateRemoved = true;
+                    }
+                    if (databaseMigration) {
+                        if (!candidateDatabaseDataPath) throw new Error("AlmaLinux MariaDB candidate data directory was not recorded.");
+                        await this.promoteAlmaDatabase(state, candidateDatabaseDataPath, backup, databaseWasRunning);
+                        migrationCompleted = true;
+                        await this.prepareDatabase(state, true);
+                        await this.databaseCompose(["up", "--detach", "--no-build", "--pull", "never", "mariadb"]);
+                        await this.waitForDatabase();
+                        if (restoreStopped && !databaseWasRunning) await this.databaseCompose(["stop", "mariadb"]);
                     }
                     this.set({
                         state: "starting",
                         message: "Promoting verified runtime configuration…",
                         services: ["runtime"],
                     });
+                    promotionStarted = true;
                     this.markStarting('web');
                     if (state.settings.optionalServices.redis) this.markStarting('redis');
                     if (state.settings.optionalServices.memcached) this.markStarting('memcached');
+                    if (runtimeMigration && redisDataDirectory && redisDataDirectory !== "/var/lib/redis")
+                        await this.remapRedisDataDirectory(path.join(this.layout.runtime.redis, "redis.conf"));
                     await this.generate(state);
                     await this.compose(["config", "--quiet"]);
                     await this.upCompatibleImage(true);
@@ -540,6 +711,7 @@ export class DockerRuntimeController {
                         JSON.stringify(state),
                         { mode: 0o600 },
                     );
+                    migrationCompleted = migrationCompleted || runtimeMigration || databaseMigration;
                     if (restoreStopped) await this.compose(["stop", "runtime"]);
                     await this.cleanGenerated(state).catch(error => console.error("Generated cleanup deferred:", error.message));
                     this.finishStarting(['web', 'redis', 'memcached']);
@@ -548,6 +720,8 @@ export class DockerRuntimeController {
                     recoveredOrPromoted = true;
                 } catch (error) {
                     this.set({ state: "starting", replacementPhase: "restoring", message: "Recovering runtime replacement; rolling back to verified configuration…", services: ["runtime"] });
+                    if (databaseMigration && !databaseWasRunning && !migrationCompleted)
+                        await this.databaseCompose(["stop", "mariadb"], true).catch(() => undefined);
                     this.appendProgress(`Replacement failed: ${error instanceof Error ? error.message : String(error)}`);
                     if (candidate) {
                         const output = await candidate.compose(["logs", "--no-color", "--tail", "60", "runtime"]).catch(() => "Candidate logs unavailable.");
@@ -556,8 +730,24 @@ export class DockerRuntimeController {
                     if (candidate)
                         await candidate
                             .compose(["down"])
-                            .then(() => { candidateRemoved = true; })
+                            .then(async () => { await candidate!.databaseCompose(["down"]); candidateRemoved = true; })
                             .catch(() => { candidateRemoved = false; });
+                    if (databaseMigration && existsSync(path.join(this.databaseRoot, "migration-freeze.json"))) {
+                        await this.restoreDatabaseMigrationFreeze();
+                    }
+                    if (!promotionStarted && previous) {
+                        if (sourceRuntimeStopped) {
+                            try {
+                                await this.compose(["start", "runtime"]);
+                                await this.healthCheck(previous.settings.selectedWebServer, previous);
+                            } catch (recoveryError) {
+                                throw new Error(`Candidate validation failed before promotion. The prior runtime could not be restarted; recovery files are retained at ${backup}. ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`);
+                            }
+                        }
+                        recoveredOrPromoted = true;
+                        const priorRuntimeState = sourceRuntimeStopped ? "was restarted and passed its health check" : sourceRuntimeWasRunning ? "was left running" : "was left stopped";
+                        throw new Error(`Candidate validation failed before promotion. The previous runtime ${priorRuntimeState}. ${error instanceof Error ? error.message : String(error)}`);
+                    }
                     if (previous) {
                         try {
                             await this.compose(["stop", "runtime"]).catch(() => undefined);
@@ -594,12 +784,24 @@ export class DockerRuntimeController {
                     candidate?.dispose();
                     if (recoveredOrPromoted && candidateRemoved) {
                         try {
-                            if (previousImage) await this.docker(["image", "rm", recoveryTag]);
-                            await fs.rm(backup, { recursive: true, force: true });
+                            if ((runtimeMigration || databaseMigration) && migrationCompleted) {
+                                if (!databaseMigration) await fs.rm(path.join(backup, "candidate-database-data"), { recursive: true, force: true });
+                                await fs.writeFile(path.join(backup, "recovery.json"), JSON.stringify({ owner: "vhostra", state: "verified-awaiting-user-removal", image: previousImage,
+                                    recoveryTag, createdAt: new Date().toISOString(), source: this.runtimeRoot, migration: "almalinux-10", databaseBackup: "candidate-database.sql", originalDatabaseData: this.layout.persistentData.mariaDb }), { mode: 0o600 });
+                                console.info(`Verified AlmaLinux migration recovery files retained at ${backup}; previous image retained as ${recoveryTag}.`);
+                            } else if (databaseMigration) {
+                                if (!runtimeMigration && previousImage) await this.docker(["image", "rm", recoveryTag]);
+                                await fs.writeFile(path.join(backup, "recovery.json"), JSON.stringify({ owner: "vhostra", state: "candidate-validation-failed", image: previousImage,
+                                    createdAt: new Date().toISOString(), source: this.runtimeRoot, migration: "almalinux-10-mariadb", databaseBackup: "candidate-database.sql", originalDatabaseData: this.layout.persistentData.mariaDb }), { mode: 0o600 });
+                                console.info(`Failed AlmaLinux MariaDB candidate backup retained at ${backup}; the existing database remains active.`);
+                            } else {
+                                if (previousImage) await this.docker(["image", "rm", recoveryTag]);
+                                await fs.rm(backup, { recursive: true, force: true });
+                            }
                         } catch (error) {
                             console.error(`Vhostra recovery cleanup deferred at ${backup}: ${error instanceof Error ? error.message : String(error)}`);
                         }
-                        await this.cleanupImages().catch(error => console.error("Vhostra image cache cleanup deferred:", error instanceof Error ? error.message : String(error)));
+                        if (!runtimeMigration && !databaseMigration) await this.cleanupImages().catch(error => console.error("Vhostra image cache cleanup deferred:", error instanceof Error ? error.message : String(error)));
                     }
                     else
                         console.error(`Vhostra retained runtime recovery files at ${backup}; recovery or candidate removal was incomplete.`);
@@ -610,6 +812,15 @@ export class DockerRuntimeController {
     async applyConfiguration() {
         const before = this.snapshot.state;
         if (before === "running") return this.restart();
+        // A stopped runtime must remain stopped while settings or generated
+        // server files change. In particular, do not start MariaDB merely to
+        // validate a configuration edit from the stopped Services screen.
+        if (before === "stopped") {
+            const state = await this.getState();
+            await this.generate(state);
+            await this.cleanGenerated(state);
+            return this.refresh();
+        }
         if (existsSync(this.composeFile) && existsSync(path.join(this.runtimeRoot, "healthy-state.json"))) return this.restart(true);
         await this.generate(await this.getState());
         return this.refresh();
@@ -802,7 +1013,13 @@ export class DockerRuntimeController {
             try {
                 await this.requireDocker();
                 if (action === "stop") await this.databaseCompose(["stop", "mariadb"]);
-                else { await this.prepareDatabase(state); if (action === "restart") { await this.databaseCompose(["stop", "mariadb"]); this.clearStopping('mariadb'); this.markStarting('mariadb'); } await this.startDatabase(); }
+                else {
+                    await this.prepareDatabase(state);
+                    if (action === "restart" && await this.databaseNeedsAlmaMigration())
+                        throw new Error("MariaDB requires the confirmed, isolated AlmaLinux migration. Use Vhostra's Restart action to coordinate the database and web runtime safely.");
+                    if (action === "restart") { await this.databaseCompose(["stop", "mariadb"]); this.clearStopping('mariadb'); this.markStarting('mariadb'); }
+                    await this.startDatabase();
+                }
                 this.clearStarting('mariadb'); this.clearStopping('mariadb'); this.clearRestarting('mariadb'); this.failedServices.delete('mariadb'); this.mariaDbStartFailed = false;
                 if (!this.fullRestart) await this.refresh(); return this.listManagedServices();
             } catch (error) { this.failedServices.add('mariadb'); this.mariaDbStartFailed = true; throw error; }
@@ -1014,8 +1231,7 @@ export class DockerRuntimeController {
             );
         const state = await this.getState();
         const php = state.settings.selectedPhpVersion.replace(".", "");
-        const packageName = state.settings.selectedWebServer === 'openlitespeed'
-            ? `lsphp${php}-${extension}` : `php${state.settings.selectedPhpVersion}-${extension}`;
+        const packageName = phpExtensionRpm(state.settings.selectedWebServer, php, extension);
         return this.runExclusive(
             "starting",
             `${actionLabel(action)} PHP extension ${extensionLabel(extension)}…`,
@@ -1027,7 +1243,7 @@ export class DockerRuntimeController {
                         "runtime",
                         "/bin/sh",
                         "-lc",
-                        `DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ${packageName} && apt-get clean && rm -rf /var/lib/apt/lists/*`,
+                        `dnf install -y --setopt=install_weak_deps=False ${packageName} && dnf clean all`,
                     ]);
                     // Package-maintained extension INI files are normally enabled by default.
                     // Where one is explicitly disabled, restore its exact package module line.
@@ -1044,8 +1260,8 @@ export class DockerRuntimeController {
                         "/bin/sh",
                         "-lc",
                         state.settings.selectedWebServer === 'openlitespeed'
-                            ? `find /usr/local/lsws/lsphp${php} -path '*/mods-available/*${extension}*.ini' -type f -print -quit`
-                            : `find /etc/php/${state.settings.selectedPhpVersion}/mods-available -maxdepth 1 -name '*${extension}*.ini' -print -quit`,
+                            ? `find /usr/local/lsws/lsphp${php}/etc/php.d -maxdepth 1 -name '*${extension}*.ini' -type f -print -quit`
+                            : `find /etc/opt/remi/php${php}/php.d -maxdepth 1 -name '*${extension}*.ini' -print -quit`,
                     ]);
                     if (!output.trim())
                         throw new Error(
@@ -1057,12 +1273,20 @@ export class DockerRuntimeController {
                         false,
                     );
                 } else {
-                    const plan = await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", `apt-get --simulate purge ${packageName}`]);
-                    const removals = plan.split(/\r?\n/).filter(line => /^Remv\s/.test(line)).map(line => line.split(/\s+/)[1]);
-                    const dependencies = removals.filter(name => name !== packageName);
-                    if (dependencies.length) throw new Error(`Cannot remove ${extensionLabel(extension)} because other installed packages depend on it: ${dependencies.join(", ")}. No packages were removed.`);
+                    const plan = await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc",
+                        `dnf remove --assumeno --setopt=clean_requirements_on_remove=False ${packageName}`], true);
+                    const removals = plan.split(/\r?\n/).flatMap(line => {
+                        const rpm = line.match(/^\s*([a-zA-Z0-9._+-]+)\s+(?:x86_64|aarch64|noarch)\s+\S/);
+                        const legacy = line.match(/^Remv\s+(\S+)/);
+                        return rpm ? [rpm[1]] : legacy ? [legacy[1]] : [];
+                    });
+                    const dependencies = [...new Set(removals.filter(name => name !== packageName))];
+                    if (!removals.includes(packageName))
+                        throw new Error(`Cannot verify the DNF removal plan for ${extensionLabel(extension)}. No packages were removed.`);
+                    if (dependencies.length)
+                        throw new Error(`Cannot remove ${extensionLabel(extension)} because other installed packages depend on it: ${dependencies.join(", ")}. No packages were removed.`);
                     await this.configureRuntimePhpExtension(php, extension, false);
-                    await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", `DEBIAN_FRONTEND=noninteractive apt-get purge -y ${packageName}`]);
+                    await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", `dnf remove -y --setopt=clean_requirements_on_remove=False ${packageName} && dnf clean all`]);
                 }
                 await this.compose([
                     "exec",
@@ -1092,7 +1316,7 @@ export class DockerRuntimeController {
                             "runtime",
                             "/bin/sh",
                             "-lc",
-                            `dpkg-query -W -f='${"${db:Status-Status}"}' ${packageName} 2>/dev/null || true`,
+                            `rpm -q ${packageName} >/dev/null 2>&1 && echo installed || true`,
                         ])
                     ).trim() === "installed";
                 if ((action === "install" || action === "enable") && !installed)
@@ -1168,8 +1392,8 @@ export class DockerRuntimeController {
                     "/bin/sh",
                     "-lc",
                     enabled
-                        ? "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y webp && apt-get clean && rm -rf /var/lib/apt/lists/*"
-                        : "DEBIAN_FRONTEND=noninteractive apt-get purge -y webp",
+                        ? "dnf install -y --setopt=install_weak_deps=False libwebp-tools && dnf clean all"
+                        : "dnf remove -y --setopt=clean_requirements_on_remove=False libwebp-tools && dnf clean all",
                 ]);
                 const output = await this.compose(
                     [
@@ -1296,7 +1520,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
 `;
         const selectedPhp = state.settings.selectedWebServer === 'openlitespeed'
             ? `/usr/local/lsws/lsphp${php}/bin/lsphp`
-            : `/usr/bin/php${state.settings.selectedPhpVersion}`;
+            : `/usr/bin/php${php}`;
         const output = await executePrivateInput(this.dockerCommand(), this.composeArguments(['exec','-T','runtime', selectedPhp, '-q', '/dev/stdin']), script);
         let result: { ok?: boolean; error?: string; code?: number | string; message?: string; identity?: string };
         try { result = JSON.parse(output.trim()); } catch { throw new Error('PHP could not complete the database access check. Check that mysqli and PDO MySQL are enabled.'); }
@@ -1409,8 +1633,11 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             const user = Buffer.from(userHex, "hex").toString(); const host = Buffer.from(hostHex, "hex").toString();
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(user) || !user) continue;
             const role = isRole === "Y";
+            const builtInPublicRole = role && user.toUpperCase() === "PUBLIC";
             const identity = role ? sqlLiteral(user) : `${sqlLiteral(user)}@${sqlLiteral(host)}`;
-            const create = role ? `CREATE ROLE ${sqlLiteral(user)}` : accountCreationStatement(await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW CREATE USER ${identity}`]));
+            // MariaDB's PUBLIC role is built in and cannot be recreated. Its
+            // grants are still included and reapplied to the candidate server.
+            const create = builtInPublicRole ? "" : role ? `CREATE ROLE ${sqlLiteral(user)}` : accountCreationStatement(await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW CREATE USER ${identity}`]));
             const grants = (await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", `SHOW GRANTS FOR ${identity}`])).trim().split("\n").filter(Boolean).sort();
             accounts.push({ user, host, role, create, grants });
         }
@@ -1420,6 +1647,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         // All selected identities are established before inter-account role grants.
         for (const account of accounts) {
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(account.user) || !account.user) throw new Error("Protected database accounts cannot be replaced by a backup.");
+            if (account.role && account.user.toUpperCase() === "PUBLIC") continue;
             const identity = account.role ? sqlLiteral(account.user) : `${sqlLiteral(account.user)}@${sqlLiteral(account.host)}`;
             const drop = replace ? `DROP ${account.role ? 'ROLE' : 'USER'} IF EXISTS ${identity};` : '';
             await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-e", `${drop} ${account.create};`]);
@@ -1432,6 +1660,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
     async removeBackupAccounts(accounts: Awaited<ReturnType<DockerRuntimeController["backupAccounts"]>>) {
         for (const account of accounts) {
             if (["root", "mysql", "mariadb.sys", "vhostra_phpmyadmin", "vhostra_pma"].includes(account.user) || !account.user) throw new Error("Protected database account.");
+            if (account.role && account.user.toUpperCase() === "PUBLIC") continue;
             const identity = account.role ? sqlLiteral(account.user) : `${sqlLiteral(account.user)}@${sqlLiteral(account.host)}`;
             await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-e", `DROP ${account.role ? 'ROLE' : 'USER'} IF EXISTS ${identity}`]);
         }
@@ -1520,11 +1749,11 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             ? '# Requires review: unsupported imported source directives are preserved in Vhostra metadata and are not applied here.\n'
             : '';
         if (server === 'apache') {
-            const config = apacheConfig(mounts);
-            const secure = host.https.enabled ? config.slice(config.indexOf('<VirtualHost')).replaceAll('<VirtualHost *:8088>', '<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/public/localhost.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/private/localhost.key\n  RequestHeader set X-Forwarded-Proto https') : '';
+            const config = apacheConfig(mounts, false, 443, true);
+            const secure = host.https.enabled ? apacheConfig(mounts.filter(({ host: item }) => item.https.enabled), true, 443, true) : '';
             return generatedMarker + warning + config + secure;
         }
-        if (server === 'nginx') return generatedMarker + warning + nginxConfig(mounts, host.https.enabled);
+        if (server === 'nginx') return generatedMarker + warning + nginxConfig(mounts, host.https.enabled, 443, true);
         const files = this.exportOpenLiteSpeedFiles(host);
         return `${generatedMarker}${warning}# httpd_config.conf\n${files.main}\n# vhosts/${host.id}/vhconf.conf\n${files.vhost}`;
     }
@@ -1535,9 +1764,10 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         const maps = openLiteSpeedConfig(mounts);
         const mapping = maps.split('\n').filter(Boolean).map(line => `  ${line}`).join('\n');
         const http = `listener VhostraHTTP {\n  address *:8088\n  secure 0\n${mapping}\n}\n`;
-        const tls = host.https.enabled ? `listener VhostraTLS {\n  address *:8443\n  secure 1\n  keyFile /etc/vhostra/certificates/private/localhost.key\n  certFile /etc/vhostra/certificates/public/localhost.pem\n${mapping}\n}\n` : '';
+        const tlsMapping = openLiteSpeedConfig(mounts.filter(({ host }) => host.https.enabled)).split('\n').filter(Boolean).map(line => `  ${line}`).join('\n');
+        const tls = host.https.enabled ? `listener VhostraTLS {\n  address *:8443\n  secure 1\n  keyFile /etc/vhostra/certificates/current/server.key\n  certFile /etc/vhostra/certificates/current/server.pem\n${tlsMapping}\n}\n` : '';
         const main = `${generatedMarker}# Add these listener and virtualHost blocks to the OpenLiteSpeed server configuration.\n${http}${tls}${openLiteSpeedVirtualHosts(mounts).replace(`/usr/local/lsws/conf/vhostra-sites/${host.id}.conf`, `$SERVER_ROOT/conf/vhosts/${host.id}/vhconf.conf`)}`;
-        return { main, vhost: generatedMarker + openLiteSpeedSiteConfig(host, container) };
+        return { main, vhost: generatedMarker + openLiteSpeedSiteConfig(host, container, true, 443) };
     }
     async repairDatabase(name: string) {
         const database = sqlIdentifier(name, "database name");
@@ -1805,6 +2035,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         }
     }
     private async upCompatibleImage(forceRecreate = false) {
+        if (process.arch === "x64") await this.requireX86V3();
         for (const site of (await this.getState()).sites.filter(site => !site.builtIn)) {
             if (!(await fs.stat(site.documentRoot).catch(() => null))?.isDirectory()) throw new Error(`Site “${site.name}” needs an existing host document root. Edit its directory in Sites before starting Services.`);
         }
@@ -1825,6 +2056,26 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
             if (state.settings.optionalServices.memcached) this.markStarting('memcached');
         }
         await this.compose(["up", "--detach", "--no-build", "--pull", "never", ...(forceRecreate ? ["--force-recreate"] : []), "--no-deps", "runtime"]);
+    }
+    private async isAlmaRuntimeImage(image: string) {
+        const rows = JSON.parse(await this.docker(["image", "inspect", image]));
+        return rows[0]?.Config?.Labels?.["com.vhostra.runtime.base"] === "almalinux-10.3";
+    }
+    private async needsAlmaMigration() {
+        if (!existsSync(this.composeFile)) return false;
+        const image = (await this.compose(["images", "--quiet", "runtime"], true)).trim().split("\n")[0];
+        return !image || !(await this.isAlmaRuntimeImage(image));
+    }
+    private async requireX86V3() {
+        const output = await this.docker([
+            "run", "--rm", "--platform", "linux/amd64", "--entrypoint", "/bin/sh", almaLinuxImage,
+            "-lc", "awk '/^flags[[:space:]]*:/ { for (i=3;i<=NF;i++) f[$i]=1; exit } END { for (x in f) print x }' /proc/cpuinfo",
+        ]);
+        const flags = new Set(output.toLowerCase().split(/\s+/));
+        const required = ["avx", "avx2", "bmi1", "bmi2", "fma", "lzcnt", "movbe", "popcnt", "sse4_1", "sse4_2"];
+        const missing = required.filter(flag => flag === "lzcnt" ? !flags.has("lzcnt") && !flags.has("abm") : !flags.has(flag));
+        if (missing.length)
+            throw new Error(`This x86-64 CPU does not provide the x86-64-v3 features required by the AlmaLinux 10 LiteSpeed/Remi package set (${missing.join(", ")}). The existing runtime was left unchanged.`);
     }
     private async requireDocker() {
         const check = await this.checkPrerequisite();
@@ -1959,6 +2210,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
             state.settings.selectedWebServer,
             state.settings.selectedPhpVersion,
             mounts,
+            state.settings.ports.https,
         );
         await fs.cp(
             existsSync(fileURLToPath(new URL("../runtime-image/", import.meta.url)))
@@ -2089,12 +2341,13 @@ foreach (['localhost', '127.0.0.1'] as $host) {
             host: AppState["virtualHosts"][number];
             container: string;
         }>,
+        httpsPort: number,
     ) {
         const generated = this.layout.configuration.generated;
         await fs.mkdir(generated, { recursive: true });
         const local = mounts.find(({ host }) => host.builtIn === "localhost");
         if (local) await fs.writeFile(path.join(this.layout.runtime.openLiteSpeed, "localhost.conf"),
-            generatedMarker + openLiteSpeedSiteConfig({ ...local.host, indexFiles: ["index.html"] }, local.container), { mode: 0o600 });
+            generatedMarker + openLiteSpeedSiteConfig({ ...local.host, indexFiles: ["index.html"] }, local.container, !this.httpsWarning, httpsPort), { mode: 0o600 });
         {
             // Always generate the PHP backend's host routing, regardless of frontend.
             const managedMounts = mounts.filter(
@@ -2128,16 +2381,15 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                             "sites",
                             `${host.id}.conf`,
                         ),
-                        generatedMarker + openLiteSpeedSiteConfig(host, container),
+                        generatedMarker + openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort),
                         { mode: 0o600 },
                     ),
                 ),
             ]);
         }
         if (server === "apache") {
-            let config = apacheConfig(mounts);
-            if (!this.httpsWarning) config += config.slice(config.indexOf("<VirtualHost")).replaceAll("<VirtualHost *:8088>",
-                "<VirtualHost *:8443>\n  SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/public/localhost.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/private/localhost.key\n  RequestHeader set X-Forwarded-Proto https");
+            let config = apacheConfig(mounts, false, httpsPort, !this.httpsWarning);
+            if (!this.httpsWarning) config += apacheConfig(mounts.filter(({ host }) => host.https.enabled), true, httpsPort, true);
             await Promise.all([
                 fs.writeFile(
                     path.join(this.layout.runtime.apache, "vhostra.conf"),
@@ -2151,7 +2403,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 ),
             ]);
         } else if (server === "nginx") {
-            const config = nginxConfig(mounts, !this.httpsWarning);
+            const config = nginxConfig(mounts, !this.httpsWarning, httpsPort, true);
             await Promise.all([
                 fs.writeFile(
                     path.join(this.layout.runtime.nginx, "default.conf"),
@@ -2171,6 +2423,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 ({ host }) => host.builtIn !== "localhost",
             );
             const main = openLiteSpeedConfig(managedMounts);
+            const tlsMaps = openLiteSpeedConfig(managedMounts.filter(({ host }) => host.https.enabled));
             const virtualHosts = openLiteSpeedVirtualHosts(managedMounts);
             await fs.mkdir(
                 path.join(this.layout.runtime.openLiteSpeed, "sites"),
@@ -2185,6 +2438,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                     generatedMarker + main,
                     { mode: 0o600 },
                 ),
+                fs.writeFile(path.join(this.layout.runtime.openLiteSpeed, "vhostra-tls-maps.conf"), generatedMarker + tlsMaps, { mode: 0o600 }),
                 fs.writeFile(
                     path.join(
                         this.layout.runtime.openLiteSpeed,
@@ -2200,13 +2454,13 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                             "sites",
                             `${host.id}.conf`,
                         ),
-                        generatedMarker + openLiteSpeedSiteConfig(host, container),
+                        generatedMarker + openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort),
                         { mode: 0o600 },
                     ),
                 ),
                 fs.writeFile(
                     path.join(generated, "openlitespeed-vhosts.conf"),
-                    generatedMarker + `${main}\n${virtualHosts}\n${managedMounts.map(({ host, container }) => `# ${host.hostname} (${host.id})\n${openLiteSpeedSiteConfig(host, container)}`).join("\n")}`,
+                    generatedMarker + `${main}\n${virtualHosts}\n${managedMounts.map(({ host, container }) => `# ${host.hostname} (${host.id})\n${openLiteSpeedSiteConfig(host, container, !this.httpsWarning, httpsPort)}`).join("\n")}`,
                     { mode: 0o600 },
                 ),
             ]);
@@ -2409,7 +2663,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
     private async installedPhpPackages() {
         const state = await this.getState();
         const php = state.settings.selectedPhpVersion.replace(".", "");
-        const prefix = state.settings.selectedWebServer === 'openlitespeed' ? `lsphp${php}` : `php${state.settings.selectedPhpVersion}`;
+        const prefix = state.settings.selectedWebServer === 'openlitespeed' ? `lsphp${php}` : `php${php}-php`;
         const output = await this.compose(
             [
                 "exec",
@@ -2417,7 +2671,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 "runtime",
                 "/bin/sh",
                 "-lc",
-                `dpkg-query -W -f='${"${db:Status-Status}"} ${"${binary:Package}"}\\n' '${prefix}-*' 2>/dev/null | awk '$1 == "installed" { print $2 }' | sed 's/^${prefix}-//' | sed 's/:.*$//' | sort -u`,
+                `rpm -qa --qf '%{NAME}\\n' | sed -n 's/^${prefix}-//p' | sed 's/^pecl-//;s/^redis6$/redis/' | sort -u`,
             ],
             true,
         );
@@ -2433,13 +2687,13 @@ foreach (['localhost', '127.0.0.1'] as $host) {
     ) {
         const state = await this.getState();
         if (state.settings.selectedWebServer !== 'openlitespeed') {
-            const minor = state.settings.selectedPhpVersion;
-            await this.compose(['exec', '-T', 'runtime', '/bin/sh', '-lc', `${enabled ? 'phpenmod' : 'phpdismod'} -v ${minor} -s fpm ${extension}`]);
+            const dir = `/etc/opt/remi/php${php}/php.d`;
+            await this.compose(['exec', '-T', 'runtime', '/bin/sh', '-lc', `dir=${dir}; source=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini' -print -quit); disabled=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini.disabled' -print -quit); if [ ${enabled ? "true" : "false"} = true ]; then if [ -n "$disabled" ]; then mv "$disabled" "${"${disabled%.disabled}"}"; elif [ -z "$source" ]; then exit 65; fi; else if [ -n "$source" ]; then mv "$source" "$source.disabled"; elif [ -z "$disabled" ]; then exit 65; fi; fi`]);
             return;
         }
         // LiteSpeed scans mods-available directly. Toggle the exact package INI
         // atomically so a disabled extension cannot stay loaded through that scan.
-        const command = `ini=/usr/local/lsws/lsphp${php}/etc/php/${php.slice(0, 1)}.${php.slice(1)}/litespeed/php.ini; sed -i '/; Vhostra extension ${extension}$/d' "$ini"; dir=/usr/local/lsws/lsphp${php}/etc/php/${php.slice(0, 1)}.${php.slice(1)}/mods-available; source=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini' -print -quit); disabled=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini.disabled' -print -quit); if [ ${enabled ? "true" : "false"} = true ]; then if [ -n "$disabled" ]; then mv "$disabled" "${"${disabled%.disabled}"}"; elif [ -z "$source" ]; then exit 65; fi; else if [ -n "$source" ]; then mv "$source" "$source.disabled"; elif [ -z "$disabled" ]; then exit 65; fi; fi`;
+        const command = `ini=/usr/local/lsws/lsphp${php}/etc/php.ini; sed -i '/; Vhostra extension ${extension}$/d' "$ini"; dir=/usr/local/lsws/lsphp${php}/etc/php.d; source=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini' -print -quit); disabled=$(find "$dir" -maxdepth 1 -type f -name '*${extension}*.ini.disabled' -print -quit); if [ ${enabled ? "true" : "false"} = true ]; then if [ -n "$disabled" ]; then mv "$disabled" "${"${disabled%.disabled}"}"; elif [ -z "$source" ]; then exit 65; fi; else if [ -n "$source" ]; then mv "$source" "$source.disabled"; elif [ -z "$disabled" ]; then exit 65; fi; fi`;
         await this.compose([
             "exec",
             "-T",
@@ -2524,6 +2778,29 @@ foreach (['localhost', '127.0.0.1'] as $host) {
     private get databaseScope(): string { return this.databaseOwner?.databaseScope ?? `${this.scope}-database`; }
     private get databaseNetwork(): string { return `${this.databaseScope}-network`; }
     private get databaseRoot(): string { return this.databaseLayout.runtime.mariaDb; }
+    private get databaseDataPath(): string {
+        const marker = path.join(this.databaseRoot, "active-data.json");
+        if (!existsSync(marker)) return this.databaseLayout.persistentData.mariaDb;
+        try {
+            const record = JSON.parse(readFileSync(marker, "utf8")) as { relativePath?: unknown };
+            if (typeof record.relativePath !== "string" || path.isAbsolute(record.relativePath)) throw new Error();
+            const resolved = path.resolve(this.databaseLayout.root, record.relativePath);
+            if (!resolved.startsWith(path.resolve(path.dirname(this.databaseLayout.persistentData.mariaDb)) + path.sep)) throw new Error();
+            return resolved;
+        } catch { throw new Error("Vhostra's active MariaDB data path record is invalid. Database startup was stopped to protect existing data."); }
+    }
+    private async setDatabaseDataPath(target: string) {
+        const root = path.resolve(this.databaseLayout.root);
+        const resolved = path.resolve(target);
+        const dataRoot = path.resolve(path.dirname(this.databaseLayout.persistentData.mariaDb));
+        if (!resolved.startsWith(dataRoot + path.sep)) throw new Error("MariaDB data directories must remain inside Vhostra managed storage.");
+        const relativePath = path.relative(root, resolved);
+        const marker = path.join(this.databaseRoot, "active-data.json");
+        const temporary = `${marker}.${randomBytes(6).toString("hex")}.tmp`;
+        await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
+        try { await fs.writeFile(temporary, JSON.stringify({ relativePath, updatedAt: new Date().toISOString() }), { mode: 0o600 }); await fs.rename(temporary, marker); }
+        finally { await fs.rm(temporary, { force: true }); }
+    }
     private databaseComposeArguments(args: string[]): string[] {
         return ["compose", "--project-name", this.databaseScope, "--project-directory", this.databaseRoot,
             "--env-file", path.join(this.databaseRoot, "secrets.env"), "--file", path.join(this.databaseRoot, "compose.yml"), ...args];
@@ -2546,13 +2823,18 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         if (!this.databaseLayout.runtime.mariaDb || !existsSync(path.join(this.databaseRoot, "compose.yml"))) return [];
         const ids = (await this.docker(["ps", ...(all ? ["--all"] : []), "--filter", `label=${managedLabel}`,
             "--filter", `label=com.docker.compose.project=${this.databaseScope}`, "--filter", "label=com.docker.compose.service=mariadb", "--quiet"])).trim().split(/\s+/).filter(Boolean);
+        const activeIds: string[] = [];
         if (ids.length) for (const row of JSON.parse(await this.docker(["inspect", ...ids]))) {
             const labels = row.Config?.Labels ?? {};
+            const dataMount = row.Mounts?.find((mount: { Source: string; Destination: string; Type: string }) => mount.Type === "bind" && mount.Destination === "/var/lib/mysql");
+            if (dataMount && path.resolve(dataMount.Source) !== path.resolve(this.databaseDataPath)
+                && String(row.Name ?? "").includes("-legacy-") && !row.State?.Running) continue;
             if (path.resolve(labels["com.docker.compose.project.working_dir"] ?? "/") !== path.resolve(this.databaseRoot)
-                || !row.Mounts?.some((mount: { Source: string; Destination: string; Type: string }) => mount.Type === "bind" && mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === path.resolve(this.databaseLayout.persistentData.mariaDb)))
+                || !dataMount || path.resolve(dataMount.Source) !== path.resolve(this.databaseDataPath))
                 throw new Error("MariaDB ownership or persistent mount does not match this Vhostra profile.");
+            activeIds.push(row.Id);
         }
-        return ids;
+        return activeIds;
     }
     private async databaseStatus(): Promise<ManagedServiceStatus["state"]> {
         try {
@@ -2576,46 +2858,57 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         return JSON.parse(await this.docker(["inspect", ...ids])).some((row: { NetworkSettings?: { Ports?: Record<string, Array<{ HostIp: string; HostPort: string }> | null> } }) =>
             Object.values(row.NetworkSettings?.Ports ?? {}).some(bindings => bindings?.some(binding => binding.HostIp === "127.0.0.1" && Number(binding.HostPort) === port)));
     }
-    private async prepareDatabase(state: AppState) {
+    private async prepareDatabase(state: AppState, exposePort = true, recoverMigrationState = true) {
         if (this.databaseOwner) return;
+        // Promotion has already journaled its own switching phase. Do not
+        // mistake that in-flight transaction for a crash on this same call.
+        if (recoverMigrationState) {
+            await this.recoverIncompleteDatabaseCutover();
+            await this.restoreDatabaseMigrationFreeze();
+        }
         await fs.mkdir(this.databaseRoot, { recursive: true });
-        await fs.mkdir(this.layout.persistentData.mariaDb, { recursive: true });
+        await this.preserveLegacyDatabaseCompose();
+        await fs.mkdir(this.databaseDataPath, { recursive: true });
         const managedRoot = await fs.realpath(this.layout.root);
-        const realData = await fs.realpath(this.layout.persistentData.mariaDb);
-        if (!realData.startsWith(managedRoot + path.sep)) throw new Error("MariaDB data links must stay inside Vhostra managed storage.");
+        const realData = await fs.realpath(this.databaseDataPath);
+        const realDataRoot = await fs.realpath(path.dirname(this.databaseLayout.persistentData.mariaDb));
+        if (!realData.startsWith(managedRoot + path.sep) || !realData.startsWith(realDataRoot + path.sep))
+            throw new Error("MariaDB data links must stay inside Vhostra managed storage.");
         await fs.mkdir(path.join(this.layout.logs, "mariadb"), { recursive: true });
         await this.ensureEnvironment();
-        const version = await fs.readFile(path.join(this.layout.persistentData.mariaDb, "mariadb_upgrade_info"), "utf8").catch(() =>
-            fs.readFile(path.join(this.layout.persistentData.mariaDb, "mysql_upgrade_info"), "utf8").catch(() => ""));
-        const hasData = existsSync(path.join(this.layout.persistentData.mariaDb, "mysql"));
-        const series = hasData ? version.trim().match(/^(\d+\.\d+)\./)?.[1] : "11.8";
+        const version = await fs.readFile(path.join(this.databaseDataPath, "mariadb_upgrade_info"), "utf8").catch(() =>
+            fs.readFile(path.join(this.databaseDataPath, "mysql_upgrade_info"), "utf8").catch(() => ""));
+        const hasData = existsSync(path.join(this.databaseDataPath, "mysql"));
+        const series = this.databaseSeries ?? (hasData ? version.trim().match(/^(\d+\.\d+)\./)?.[1] : "11.8");
         if (!series || !["10.6", "10.11", "11.4", "11.8"].includes(series)) throw new Error("This MariaDB datadir requires its original server series. Export a logical backup with that server before a supported migration; Vhostra will not implicitly upgrade or reset it.");
-        await writeIfMissing(path.join(this.databaseRoot, "vhostra.cnf"), "[mariadb]\nskip-name-resolve\ninnodb_buffer_pool_size=64M\nmax_connections=50\nthread_cache_size=4\ntable_open_cache=400\ntmp_table_size=16M\nmax_heap_table_size=16M\nmax_allowed_packet=64M\nperformance_schema=OFF\nlog_error=/var/log/vhostra/mariadb.log\n", { mode: 0o600 });
+        const packageVersion: Record<string, string> = { "10.6": "10.6.28-1.el10", "10.11": "10.11.20-1.el10", "11.4": "11.4.14-1.el10", "11.8": "11.8.10-1.el10" };
+        if (!packageVersion[series]) throw new Error("This MariaDB release series has no pinned AlmaLinux package mapping.");
+        await writeIfMissing(path.join(this.databaseRoot, "vhostra.cnf"), "[client]\nsocket=/run/mysqld/mysqld.sock\n\n[mariadb]\nsocket=/run/mysqld/mysqld.sock\nskip-name-resolve\ninnodb_buffer_pool_size=64M\nmax_connections=50\nthread_cache_size=4\ntable_open_cache=400\ntmp_table_size=16M\nmax_heap_table_size=16M\nmax_allowed_packet=64M\nperformance_schema=OFF\nlog_error=/var/log/vhostra/mariadb.log\n", { mode: 0o600 });
         const source = existsSync(fileURLToPath(new URL("../runtime-image/mariadb/", import.meta.url))) ? fileURLToPath(new URL("../runtime-image/mariadb/", import.meta.url)) : path.join(process.resourcesPath, "runtime-image/mariadb");
         await fs.cp(source, path.join(this.databaseRoot, "image"), { recursive: true });
         const secret = (await fs.readFile(path.join(this.databaseRoot, "secrets.env"), "utf8")).match(/^MARIADB_ROOT_PASSWORD=(.+)$/m)?.[1];
         if (!secret) throw new Error("Missing local MariaDB initialization secret.");
         await writeIfMissing(path.join(this.databaseRoot, "root-password"), secret, { mode: 0o600 });
         const identity = createHash("sha256").update(series);
-        for (const name of ["Dockerfile", "entrypoint.sh", "logrotate.conf"]) identity.update(await fs.readFile(path.join(this.databaseRoot, "image", name)));
+        for (const name of ["Dockerfile", "dnf.conf", "entrypoint.sh", "logrotate.conf"]) identity.update(await fs.readFile(path.join(this.databaseRoot, "image", name)));
         const imageName = `vhostra-mariadb:build-${identity.digest("hex").slice(0, 24)}`;
         const name = this.scope === projectName ? "vhostra-mariadb" : `${this.scope}-mariadb`;
+        const databasePorts = exposePort ? `\n      - ${q(`127.0.0.1:${state.settings.ports.mariadb}:3306`)}` : " []";
         const file = `name: ${this.databaseScope}
 services:
   mariadb:
     image: ${imageName}
     build:
       context: ./image
-      args: { MARIADB_SERIES: ${q(series)} }
-      labels: { com.vhostra.managed: "true", com.vhostra.purpose: "mariadb-image" }
+      args: { MARIADB_SERIES: ${q(series)}, MARIADB_PACKAGE_VERSION: ${q(packageVersion[series])} }
+      labels: { com.vhostra.managed: "true", com.vhostra.purpose: "mariadb-image", com.vhostra.database-os: "almalinux10" }
     container_name: ${name}
     labels: { com.vhostra.managed: "true", com.vhostra.purpose: "mariadb" }
     stop_grace_period: 60s
-    ports:
-      - ${q(`127.0.0.1:${state.settings.ports.mariadb}:3306`)}
+    ports:${databasePorts}
     volumes:
-      - ${q(`${this.layout.persistentData.mariaDb}:/var/lib/mysql`)}
-      - ${q(`${this.databaseRoot}/vhostra.cnf:/etc/mysql/mariadb.conf.d/99-vhostra.cnf:ro`)}
+      - ${q(`${this.databaseDataPath}:/var/lib/mysql`)}
+      - ${q(`${this.databaseRoot}/vhostra.cnf:/etc/my.cnf.d/99-vhostra.cnf:ro`)}
       - ${q(`${this.databaseRoot}/root-password:/run/secrets/root-password:ro`)}
       - ${q(`${this.layout.logs}/mariadb:/var/log/vhostra`)}
     healthcheck:
@@ -2640,12 +2933,248 @@ networks:
         // Byte-identical configuration does not touch the independently running DB.
         if (await fs.readFile(target, "utf8").catch(() => "") !== file) await fs.writeFile(target, file, { mode: 0o600 });
     }
+    private async preserveLegacyDatabaseCompose() {
+        const composeFile = path.join(this.databaseRoot, "compose.yml");
+        const legacyCompose = path.join(this.databaseRoot, "legacy-compose.yml");
+        if (existsSync(legacyCompose) || !existsSync(composeFile)) return;
+        const prior = await fs.readFile(composeFile, "utf8");
+        const image = prior.match(/^\s*image:\s*(vhostra-mariadb:build-[a-f0-9]{24})\s*$/m)?.[1];
+        if (!image) return;
+        try {
+            const details = JSON.parse(await this.docker(["image", "inspect", image]))[0];
+            if (details.Config?.Labels?.["com.vhostra.database-os"] === "almalinux10") return;
+            await fs.writeFile(legacyCompose, prior, { mode: 0o600, flag: "wx" });
+            await fs.writeFile(path.join(this.databaseRoot, "legacy-image.json"), JSON.stringify({ image, id: details.Id }), { mode: 0o600, flag: "wx" });
+        } catch { /* If the old image was removed, migration will fail closed. */ }
+    }
+    private async databaseNeedsAlmaMigration(): Promise<boolean> {
+        const ids = await this.databaseContainerIds(true);
+        if (ids.length) {
+            const images = JSON.parse(await this.docker(["inspect", ...ids])).map((row: { Image: string }) => row.Image);
+            for (const image of images) {
+                const [details] = JSON.parse(await this.docker(["image", "inspect", image]));
+                if (details.Config?.Labels?.["com.vhostra.database-os"] !== "almalinux10") return true;
+            }
+            return false;
+        }
+        return existsSync(path.join(this.databaseDataPath, "mysql"))
+            && !existsSync(path.join(this.databaseDataPath, ".vhostra-almalinux10"));
+    }
+    private async recoverIncompleteDatabaseCutover() {
+        if (this.databaseOwner) return;
+        const file = path.join(this.databaseRoot, "migration-state.json");
+        let journal: { phase?: string; oldDataPath?: string; oldCompose?: string; oldRunning?: boolean };
+        try { journal = JSON.parse(await fs.readFile(file, "utf8")); } catch { return; }
+        if (journal.phase !== "switching") return;
+        if (!journal.oldDataPath || !journal.oldCompose || !path.resolve(journal.oldDataPath).startsWith(path.resolve(this.databaseLayout.root) + path.sep))
+            throw new Error("An interrupted MariaDB migration has an invalid recovery journal. Vhostra retained all files and stopped startup for manual recovery.");
+        await this.databaseCompose(["stop", "mariadb"], true).catch(() => undefined);
+        const ids = (await this.docker(["ps", "--all", "--quiet", "--filter", `label=${managedLabel}`, "--filter", `label=com.docker.compose.project=${this.databaseScope}`, "--filter", "label=com.docker.compose.service=mariadb"])).trim().split(/\s+/).filter(Boolean);
+        for (const id of ids) await this.docker(["rm", "--force", id]).catch(() => undefined);
+        await this.setDatabaseDataPath(journal.oldDataPath);
+        await fs.copyFile(journal.oldCompose, path.join(this.databaseRoot, "compose.yml"));
+        if (journal.oldRunning) {
+            await this.databaseCompose(["up", "--detach", "--no-build", "--pull", "never", "mariadb"]);
+            await this.waitForDatabase();
+        }
+        await fs.writeFile(file, JSON.stringify({ ...journal, phase: "rolled-back-after-interruption", completedAt: new Date().toISOString() }), { mode: 0o600 });
+    }
+    private async freezeDatabaseForMigration(wasRunning: boolean) {
+        const values = (await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "-e", "SELECT @@GLOBAL.read_only, @@GLOBAL.event_scheduler"])).trim().split(/\s+/);
+        if (values.length !== 2 || !["0", "1"].includes(values[0]) || !["ON", "OFF", "DISABLED"].includes(values[1].toUpperCase()))
+            throw new Error("Vhostra could not safely inspect MariaDB write and event settings before migration.");
+        const record = { owner: "vhostra", phase: "freezing", dataPath: this.databaseDataPath,
+            wasRunning, readOnly: values[0] === "1", eventScheduler: values[1].toUpperCase(),
+            startedAt: new Date().toISOString() };
+        const file = path.join(this.databaseRoot, "migration-freeze.json");
+        const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+        await fs.mkdir(this.databaseRoot, { recursive: true, mode: 0o700 });
+        await fs.writeFile(temporary, JSON.stringify(record), { mode: 0o600 });
+        await fs.rename(temporary, file);
+        const sql = [record.eventScheduler === "ON" ? "SET GLOBAL event_scheduler=OFF" : "", "SET GLOBAL read_only=ON"].filter(Boolean).join("; ");
+        await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-e", sql]);
+    }
+    private async restoreDatabaseMigrationFreeze() {
+        const file = path.join(this.databaseRoot, "migration-freeze.json");
+        let record: { owner?: string; dataPath?: string; wasRunning?: boolean; readOnly?: boolean; eventScheduler?: string };
+        try { record = JSON.parse(await fs.readFile(file, "utf8")); } catch { return; }
+        if (record.owner !== "vhostra" || typeof record.dataPath !== "string" || typeof record.wasRunning !== "boolean"
+            || typeof record.readOnly !== "boolean" || !["ON", "OFF", "DISABLED"].includes(record.eventScheduler ?? ""))
+            throw new Error("MariaDB's interrupted migration freeze record is invalid; Vhostra retained all data and stopped startup for safe recovery.");
+        const journalPath = path.join(this.databaseRoot, "migration-state.json");
+        let journal: { phase?: string } = {};
+        try { journal = JSON.parse(await fs.readFile(journalPath, "utf8")); } catch { /* no cutover journal */ }
+        if (journal.phase === "committed") { await fs.rm(file, { force: true }); return; }
+        const oldData = path.resolve(record.dataPath);
+        const managedDataRoot = path.resolve(path.dirname(this.databaseLayout.persistentData.mariaDb));
+        if (!oldData.startsWith(managedDataRoot + path.sep)) throw new Error("MariaDB's interrupted migration freeze points outside managed storage.");
+        const saved = JSON.parse(await fs.readFile(path.join(this.databaseRoot, "legacy-image.json"), "utf8").catch(() => "{}")) as { image?: string; id?: string };
+        const legacyCompose = path.join(this.databaseRoot, "legacy-compose.yml");
+        if (!saved.image || !/^vhostra-mariadb:build-[a-f0-9]{24}$/.test(saved.image)
+            || !saved.id || !/^sha256:[a-f0-9]{64}$/.test(saved.id) || !existsSync(legacyCompose))
+            throw new Error("Vhostra cannot verify the retained source MariaDB image and Compose file to recover the interrupted migration.");
+        await this.docker(["tag", saved.id, saved.image]);
+        let ids = (await this.docker(["ps", "--all", "--quiet", "--filter", `label=${managedLabel}`, "--filter", `label=com.docker.compose.project=${this.databaseScope}`, "--filter", "label=com.docker.compose.service=mariadb"])).trim().split(/\s+/).filter(Boolean);
+        const valid = async () => {
+            if (!ids.length) return false;
+            const rows = JSON.parse(await this.docker(["inspect", ...ids]));
+            return rows.some((row: { Image: string; Mounts?: Array<{ Source: string; Destination: string; Type: string }> }) => row.Image === saved.id
+                && row.Mounts?.some(mount => mount.Type === "bind" && mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === oldData));
+        };
+        if (!(await valid())) {
+            await this.docker(["compose", "--project-name", this.databaseScope, "--project-directory", this.databaseRoot,
+                "--env-file", path.join(this.databaseRoot, "secrets.env"), "--file", legacyCompose,
+                "up", "--detach", "--no-build", "--pull", "never", "mariadb"]);
+            ids = (await this.docker(["ps", "--all", "--quiet", "--filter", `label=${managedLabel}`, "--filter", `label=com.docker.compose.project=${this.databaseScope}`, "--filter", "label=com.docker.compose.service=mariadb"])).trim().split(/\s+/).filter(Boolean);
+        }
+        if (!(await valid())) throw new Error("Vhostra could not verify the original MariaDB image and data mount during interrupted-freeze recovery.");
+        const rows = JSON.parse(await this.docker(["inspect", ...ids]));
+        const row = rows.find((item: { Image: string; Mounts?: Array<{ Source: string; Destination: string; Type: string }> }) => item.Image === saved.id
+            && item.Mounts?.some(mount => mount.Type === "bind" && mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === oldData));
+        if (!row) throw new Error("The retained MariaDB container disappeared during interrupted-freeze recovery.");
+        if (!row.State?.Running) await this.docker(["start", row.Id]);
+        let ready = false;
+        for (let attempt = 0; attempt < 60; attempt++) {
+            try { await this.docker(["exec", row.Id, "mariadb", "--protocol=socket", "-uroot", "-N", "-e", "SELECT 1"]); ready = true; break; }
+            catch { await new Promise(resolve => setTimeout(resolve, 1000)); }
+        }
+        if (!ready) throw new Error("The original MariaDB server did not become ready during interrupted-freeze recovery.");
+        const restoreSql = [`SET GLOBAL read_only=${record.readOnly ? "ON" : "OFF"}`,
+            record.eventScheduler === "DISABLED" ? "" : `SET GLOBAL event_scheduler=${record.eventScheduler}`].filter(Boolean).join("; ");
+        await this.docker(["exec", row.Id, "mariadb", "--protocol=socket", "-uroot", "-e", restoreSql]);
+        if (!record.wasRunning) await this.docker(["stop", "--time", "60", row.Id]);
+        await fs.rm(file, { force: true });
+    }
+    private async promoteAlmaDatabase(state: AppState, newDataPath: string, backup: string, oldRunning: boolean) {
+        const composePath = path.join(this.databaseRoot, "compose.yml");
+        const savedCompose = path.join(this.databaseRoot, "legacy-compose.yml");
+        const savedImagePath = path.join(this.databaseRoot, "legacy-image.json");
+        if (!existsSync(savedCompose) || !existsSync(savedImagePath))
+            throw new Error("The original MariaDB image and Compose configuration were not retained. The database cutover was refused.");
+        const savedImage = JSON.parse(await fs.readFile(savedImagePath, "utf8")) as { image?: string; id?: string };
+        if (!savedImage.image || !/^vhostra-mariadb:build-[a-f0-9]{24}$/.test(savedImage.image) || !savedImage.id)
+            throw new Error("The retained MariaDB image record is invalid. The database cutover was refused.");
+        const oldDataPath = this.databaseDataPath;
+        const ids = await this.databaseContainerIds(true);
+        if (ids.length !== 1) throw new Error("Vhostra expected exactly one source MariaDB container for cutover.");
+        const [row] = JSON.parse(await this.docker(["inspect", ids[0]]));
+        const recoveryImage = "vhostra-mariadb:recovery-" + randomBytes(8).toString("hex");
+        await this.docker(["tag", row.Image, recoveryImage]);
+        const legacyComposeText = (await fs.readFile(savedCompose, "utf8")).replace(
+            /^\s*image:\s*vhostra-mariadb:build-[a-f0-9]{24}\s*$/m,
+            "    image: " + recoveryImage,
+        );
+        const recoveryCompose = path.join(this.databaseRoot, "recovery-compose.yml");
+        await fs.writeFile(recoveryCompose, legacyComposeText, { mode: 0o600 });
+        const journalFile = path.join(this.databaseRoot, "migration-state.json");
+        const journal = { owner: "vhostra", phase: "switching", oldDataPath, newDataPath, oldCompose: recoveryCompose,
+            oldImage: recoveryImage, oldContainerImageId: row.Image, oldContainerName: row.Name, oldRunning, backup,
+            startedAt: new Date().toISOString() };
+        await fs.writeFile(journalFile, JSON.stringify(journal), { mode: 0o600 });
+        try {
+            if (row.State?.Running) await this.docker(["stop", "--time", "60", ids[0]]);
+            await this.docker(["rm", ids[0]]);
+            await this.setDatabaseDataPath(newDataPath);
+            await this.prepareDatabase(state, false, false);
+            await this.startDatabase();
+            await this.databaseCompose(["exec", "-T", "mariadb", "mariadb-check", "--check", "--all-databases"]);
+            await this.backupDatabaseMetadata();
+            await fs.writeFile(journalFile, JSON.stringify({ ...journal, phase: "committed", committedAt: new Date().toISOString() }), { mode: 0o600 });
+            await fs.rm(path.join(this.databaseRoot, "migration-freeze.json"), { force: true });
+        } catch (error) {
+            try {
+                const currentIds = await this.databaseContainerIds(true).catch(() => []);
+                if (currentIds.length) {
+                    await this.databaseCompose(["stop", "mariadb"], true).catch(() => undefined);
+                    await this.docker(["rm", "--force", ...currentIds]).catch(() => undefined);
+                }
+                await this.setDatabaseDataPath(oldDataPath);
+                await fs.copyFile(recoveryCompose, composePath);
+                if (oldRunning) {
+                    await this.databaseCompose(["up", "--detach", "--no-build", "--pull", "never", "mariadb"]);
+                    await this.waitForDatabase();
+                }
+                await fs.writeFile(journalFile, JSON.stringify({ ...journal, phase: "rolled-back", completedAt: new Date().toISOString() }), { mode: 0o600 });
+            } catch (rollbackError) {
+                throw new Error("MariaDB cutover failed and automatic pre-traffic recovery could not restart the prior database. Original data and the verified backup remain at " + backup + ". " + (rollbackError instanceof Error ? rollbackError.message : String(rollbackError)));
+            }
+            throw new Error("MariaDB cutover failed before website traffic resumed. The original database was restored automatically. " + (error instanceof Error ? error.message : String(error)));
+        }
+    }
+    private async databaseNamesForRecovery() {
+        const output = await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", "SELECT HEX(SCHEMA_NAME) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql','sys','information_schema','performance_schema') ORDER BY SCHEMA_NAME"]);
+        return output.trim().split(/\r?\n/).filter(Boolean).sort();
+    }
+    private async databaseTablesForRecovery() {
+        const output = await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "--raw", "-e", "SELECT HEX(TABLE_SCHEMA), HEX(TABLE_NAME), TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('mysql','sys','information_schema','performance_schema') ORDER BY TABLE_SCHEMA, TABLE_NAME"]);
+        return output.trim().split(/\r?\n/).filter(Boolean).sort();
+    }
+    private async createConsistentDatabaseDump(destination: string) {
+        const temporary = `${destination}.${randomBytes(6).toString("hex")}.tmp`;
+        try {
+            await executeWithOutput(
+                this.dockerCommand(),
+                this.databaseComposeArguments([
+                    "exec", "-T", "mariadb", "mariadb-dump", "-uroot",
+                    "--all-databases", "--ignore-database=mysql", "--ignore-database=sys", "--lock-all-tables", "--routines", "--events",
+                    "--triggers", "--hex-blob", "--skip-comments", "--skip-dump-date",
+                ]),
+                temporary,
+            );
+            const stat = await fs.stat(temporary);
+            if (!stat.size) throw new Error("The local MariaDB recovery dump is empty.");
+            const sha256 = createHash("sha256");
+            for await (const chunk of createReadStream(temporary)) sha256.update(chunk);
+            await fs.chmod(temporary, 0o600);
+            await fs.rename(temporary, destination);
+            return { bytes: stat.size, sha256: sha256.digest("hex") };
+        } catch (error) {
+            await fs.rm(temporary, { force: true });
+            throw error;
+        }
+    }
+    private async checkMigrationDiskSpace(state: AppState) {
+        await fs.mkdir(this.layout.backups, { recursive: true, mode: 0o700 });
+        let siteBytes = 0;
+        const measure = async (value: string, seen = new Set<string>()): Promise<number> => {
+            const real = await fs.realpath(value);
+            if (seen.has(real)) return 0;
+            seen.add(real);
+            const info = await fs.stat(real);
+            if (!info.isDirectory()) return info.size;
+            let total = 0;
+            for (const entry of await fs.readdir(real)) total += await measure(path.join(real, entry));
+            return total;
+        };
+        for (const site of state.sites) siteBytes += await measure(site.documentRoot);
+        const databaseSize = Number((await this.databaseCompose(["exec", "-T", "mariadb", "mariadb", "-uroot", "-N", "-e", "SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES"])).trim());
+        if (!Number.isFinite(databaseSize) || databaseSize < 0) throw new Error("Vhostra could not estimate MariaDB size for migration preflight.");
+        const runtimeIds = (await this.compose(["ps", "--all", "--quiet", "runtime"], true)).trim().split(/\s+/).filter(Boolean);
+        let runtimeWritableBytes = 0;
+        if (runtimeIds.length > 1) throw new Error("Vhostra found multiple runtime containers and cannot estimate migration storage safely.");
+        if (runtimeIds.length) {
+            const [container] = JSON.parse(await this.docker(["inspect", "--size", runtimeIds[0]]));
+            const labels = container.Config?.Labels ?? {};
+            if (labels["com.vhostra.managed"] !== "true" || labels["com.docker.compose.service"] !== "runtime"
+                || labels["com.docker.compose.project"] !== this.scope
+                || path.resolve(labels["com.docker.compose.project.working_dir"] ?? "/") !== path.resolve(this.runtimeRoot))
+                throw new Error("Vhostra could not confirm ownership of the runtime container for migration storage estimation.");
+            runtimeWritableBytes = Number(container.SizeRw);
+            if (!Number.isFinite(runtimeWritableBytes) || runtimeWritableBytes < 0)
+                throw new Error("Vhostra could not estimate runtime writable-layer size for migration preflight.");
+        }
+        const available = await fs.statfs(this.layout.backups);
+        const freeBytes = available.bavail * available.bsize;
+        const requiredBytes = Math.ceil(siteBytes * 1.25 + databaseSize * 3.5 + runtimeWritableBytes * 2.25 + 512 * 1024 * 1024);
+        if (freeBytes < requiredBytes)
+            throw new Error(`AlmaLinux migration needs approximately ${formatBytes(requiredBytes)} of free space for site copies, runtime/Redis recovery data, and the verified database recovery copy; ${formatBytes(freeBytes)} is available. No runtime replacement was attempted.`);
+    }
     private async startDatabase() {
         if (this.databaseOwner) { if (["stopped", "not-created"].includes(await this.databaseStatus())) return; await this.waitForDatabase(); return; }
         // One-time handover: never allow two servers to open the same datadir.
         const all = (await this.docker(["ps", "--all", "--quiet"])).trim().split(/\s+/).filter(Boolean);
         if (all.length) for (const row of JSON.parse(await this.docker(["inspect", ...all]))) {
-            if (!row.Mounts?.some((mount: { Source: string; Destination: string }) => mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === path.resolve(this.layout.persistentData.mariaDb))) continue;
+            if (!row.Mounts?.some((mount: { Source: string; Destination: string }) => mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === path.resolve(this.databaseDataPath))) continue;
             if (row.Config?.Labels?.["com.docker.compose.project"] === this.databaseScope) continue;
             const labels = row.Config?.Labels ?? {};
             if (labels["com.vhostra.managed"] !== "true" || labels["com.docker.compose.project"] !== this.scope || labels["com.docker.compose.service"] !== "runtime"
@@ -2655,6 +3184,8 @@ networks:
         // A healthy database is already ready. Avoid a redundant Compose up,
         // which can replace it if unrelated generated configuration changed.
         if (await this.databaseStatus() === 'running') { this.clearStarting('mariadb'); return; }
+        if (await this.databaseNeedsAlmaMigration())
+            throw new Error("This MariaDB datadir is still owned by the original database image. Use Vhostra's confirmed Restart migration to create and validate an isolated AlmaLinux database before cutover.");
         const tag = (await fs.readFile(path.join(this.databaseRoot, "compose.yml"), "utf8")).match(/image: (vhostra-mariadb:build-[a-f0-9]{24})/)?.[1];
         if (!tag) throw new Error("Invalid MariaDB image identity.");
         const image = (await this.docker(["image", "ls", "--quiet", "--filter", `reference=${tag}`])).trim();
@@ -2710,6 +3241,47 @@ networks:
             if (row.Name === this.databaseNetwork && row.Labels?.["com.vhostra.managed"] === "true" && row.Labels?.["com.vhostra.purpose"] === "database-network" && !Object.keys(row.Containers ?? {}).length) await this.docker(["network", "rm", id]);
         }
     }
+    private async preserveRedisDataForMigration(): Promise<string | null> {
+        const redisConfig = path.join(this.layout.runtime.redis, "redis.conf");
+        const config = await fs.readFile(redisConfig, "utf8");
+        // Runtime includes/ACL files may carry credentials or persistence paths
+        // outside the managed config tree. Refuse the migration until those can
+        // be mapped deliberately rather than silently dropping them.
+        if (/^\s*include\s+/mi.test(config) || /^\s*aclfile\s+/mi.test(config))
+            throw new Error("Redis uses an external include or ACL file. Migration was stopped to preserve Redis authentication and configuration; move it into the Vhostra Redis configuration folder before retrying.");
+        const configuredDirs = [...config.matchAll(/^\s*dir\s+(.+?)\s*$/gmi)].map(match => match[1].replace(/^['"]|['"]$/g, ""));
+        if (new Set(configuredDirs).size > 1)
+            throw new Error("Redis has multiple persistence directory directives. Migration was stopped because their data locations cannot be mapped safely.");
+        const saveLines = config.split(/\r?\n/).filter(line => /^\s*save\s+/i.test(line));
+        const hasPersistence = /^\s*appendonly\s+yes\b/im.test(config) || !saveLines.length || saveLines.some(line => !/^\s*save\s+["']{2}\s*(?:#.*)?$/i.test(line));
+        if (!configuredDirs.length && hasPersistence)
+            throw new Error("Redis persistence is enabled without an explicit data directory. Migration was stopped because the existing Redis data location cannot be proven safely.");
+        if (configuredDirs.some(directory => !path.posix.isAbsolute(directory)))
+            throw new Error("Redis uses a relative persistence directory. Migration was stopped because its data location cannot be mapped safely.");
+        if (configuredDirs.some(directory => directory === "/" || directory.includes("\0")))
+            throw new Error("Redis uses an unsafe persistence directory. Migration was stopped to preserve its existing data.");
+        const containerIds = (await this.compose(["ps", "--all", "--quiet", "runtime"], true)).trim().split(/\s+/).filter(Boolean);
+        if (containerIds.length !== 1) throw new Error("Vhostra could not identify exactly one stopped runtime container for Redis data preservation.");
+        const dataRoot = path.join(this.layout.runtime.redis, "data");
+        await fs.mkdir(dataRoot, { recursive: true, mode: 0o700 });
+        const directories = configuredDirs.length ? [...new Set(configuredDirs)] : [];
+        for (const directory of directories) {
+            try {
+                await this.docker(["cp", `${containerIds[0]}:${directory}/.`, dataRoot]);
+            } catch (error) {
+                if (/Could not find the file|no such file or directory/i.test(error instanceof Error ? error.message : String(error)))
+                    throw new Error(`Redis persistence directory ${directory} was not present in the old runtime. Migration was stopped rather than risk losing Redis data.`);
+                throw error;
+            }
+        }
+        return directories[0] ?? null;
+    }
+    private async remapRedisDataDirectory(configFile: string) {
+        const config = await fs.readFile(configFile, "utf8");
+        const rewritten = config.replace(/^([ \t]*dir[ \t]+).+?([ \t]*)$/gmi, "$1/var/lib/redis$2");
+        if (rewritten === config) throw new Error("Redis data directory could not be safely remapped in the candidate configuration.");
+        await fs.writeFile(configFile, rewritten, { mode: 0o600 });
+    }
     private async docker(args: string[]) {
         this.counters.dockerCalls++;
         try { return await execute(this.dockerCommand(), args, false, undefined, 60000); }
@@ -2721,11 +3293,11 @@ networks:
     private async compose(args: string[], allowFailure = false) {
         this.counters.composeCalls++;
         const action = args[0];
-        const safeExec = action === "exec" && (args.includes("supervisorctl") || args.includes("redis-cli") || args.some(arg => /^DEBIAN_FRONTEND=noninteractive apt-get (?:update|purge)/.test(arg)));
+        const safeExec = action === "exec" && (args.includes("supervisorctl") || args.includes("redis-cli") || args.some(arg => /^dnf (?:install|remove|makecache)/.test(arg)));
         const streamable = safeExec || ["up", "build", "pull", "stop", "down", "restart", "start"].includes(action);
         if (this.progress && streamable) this.appendProgress(`Docker Compose: ${action} (${this.scope})`);
         const result = await execute(this.dockerCommand(), this.composeArguments(args), allowFailure,
-            streamable ? text => this.appendProgress(text) : undefined, ["up", "build", "pull"].includes(action) || safeExec && args.some(arg => arg.startsWith("DEBIAN_FRONTEND=noninteractive apt-get")) ? 15 * 60_000 : 120_000);
+            streamable ? text => this.appendProgress(text) : undefined, ["up", "build", "pull"].includes(action) || safeExec && args.some(arg => /^dnf (?:install|remove|makecache)/.test(arg)) ? 15 * 60_000 : 120_000);
         if (this.progress && streamable) this.appendProgress(`✓ Docker Compose ${action} completed`);
         return result;
     }
@@ -2795,6 +3367,20 @@ const execute = (command: string, args: string[], allowFailure = false, output?:
                   );
         });
     });
+
+const executeCapture = (command: string, args: string[], timeoutMs: number, maxBytes: number) =>
+    new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let timedOut = false;
+        const timeout = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, timeoutMs);
+        const force = setTimeout(() => { if (timedOut) child.kill('SIGKILL'); }, timeoutMs + 3000);
+        timeout.unref(); force.unref();
+        let stdout = ''; let stderr = '';
+        child.stdout.on('data', chunk => { stdout = (stdout + String(chunk)).slice(-maxBytes); });
+        child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-maxBytes); });
+        child.once('error', error => { clearTimeout(timeout); clearTimeout(force); reject(error); });
+        child.once('close', code => { clearTimeout(timeout); clearTimeout(force); resolve({ exitCode: timedOut ? 124 : code ?? 1, stdout, stderr }); });
+    });
 function buildFailureSummary(output: string): string {
     const lines = output.split(/\r?\n/).map(line => line.replace(/^(?:#\d+\s+\d+(?:\.\d+)?\s+|\s*=>\s*)/, '').trim()).filter(Boolean);
     const diagnostic = lines.find(line => /(?:E:\s|Err:\s|Unable to locate package|has no installation candidate|unmet dependencies|Vhostra build error:|GPG error:|Could not resolve|Temporary failure resolving)/i.test(line));
@@ -2858,6 +3444,17 @@ const executeWithOutput = async (
         }),
     ]); } catch (error) { child.kill("SIGTERM"); throw error; }
 };
+const sha256File = async (file: string) => {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    return hash.digest("hex");
+};
+const formatBytes = (value: number) => {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let size = value, index = 0;
+    while (size >= 1024 && index < units.length - 1) { size /= 1024; index += 1; }
+    return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+};
 const parseJsonLines = (value: string) =>
     value.split("\n").flatMap((line) => {
         try {
@@ -2882,6 +3479,11 @@ const normalizeExtensionId = (value: string) =>
         .replace(/[ _]/g, "-")
         .replace(/[^a-z0-9-]/g, "")
         .replace(/^ioncube(?:-php)?-loader$/, "ioncube");
+const phpExtensionRpm = (server: WebServer, php: string, extension: string) => {
+    const pecl = ["apcu", "imagick", "imap", "memcached", "msgpack", "redis"].includes(extension);
+    if (server === "openlitespeed") return `lsphp${php}-${pecl ? "pecl-" : ""}${extension}`;
+    return `php${php}-php-${pecl ? `pecl-${extension === "redis" ? "redis6" : extension}` : extension}`;
+};
 const extensionLabel = (id: string) =>
     id === "opcache"
         ? "Zend OPcache"
@@ -2997,8 +3599,12 @@ function apacheConfig(
         host: AppState["virtualHosts"][number];
         container: string;
     }>,
+    secure = false,
+    httpsPort = 443,
+    httpsAvailable = true,
 ) {
-    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:8088>\n  ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
+    const port = secure ? 8443 : 8088;
+    return `ErrorLog /var/log/vhostra/apache-error.log\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\nProxyPreserveHost On\nRequestHeader set X-Forwarded-Proto http\nRequestHeader set X-Vhostra-Request-Line "expr=%{THE_REQUEST}"\nDirectoryIndex index.php index.html\n${[...mounts].sort((a, b) => Number(Boolean(b.host.builtIn)) - Number(Boolean(a.host.builtIn))).map(({ host, container }) => `<VirtualHost *:${port}>\n  ${secure ? `SSLEngine on\n  SSLCertificateFile /etc/vhostra/certificates/current/server.pem\n  SSLCertificateKeyFile /etc/vhostra/certificates/current/server.key\n  RequestHeader set X-Forwarded-Proto https\n  ` : ''}${!secure && httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true ? `RewriteEngine On\n  RewriteRule ^ https://${host.hostname}${httpsPortSuffix(httpsPort)}%{REQUEST_URI} [R=301,L,NE]\n  ` : ''}ServerName ${host.hostname}\n  Header always set X-Vhostra-Site "${host.id}"\n  ${host.aliases.map((alias) => `ServerAlias ${alias}`).join("\n  ")}\n  DocumentRoot ${container}\n  DirectoryIndex ${host.builtIn === "localhost" ? "index.html" : (host.indexFiles ?? ["index.php", "index.html"]).join(" ")}\n  <FilesMatch "\\.php$">\n    SetHandler "proxy:fcgi://127.0.0.1:8089"\n  </FilesMatch>\n  <Directory ${container}>\n    Options FollowSymLinks\n    AllowOverride ${host.rewriteEnabled === false ? "None" : "FileInfo Options=Indexes,MultiViews"}\n    Require all granted\n  </Directory>\n  ErrorLog /var/log/vhostra/sites/${host.id}/error.log\n  CustomLog /var/log/vhostra/sites/${host.id}/access.log combined\n</VirtualHost>`).join("\n\n")}\n`;
 }
 function nginxConfig(
     mounts: Array<{
@@ -3006,8 +3612,10 @@ function nginxConfig(
         container: string;
     }>,
     httpsEnabled: boolean,
+    httpsPort = 443,
+    httpsAvailable = true,
 ) {
-    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/public/localhost.pem;\n  ssl_certificate_key /etc/vhostra/certificates/private/localhost.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
+    return `${mounts.map(({ host, container }) => `server {\n  server_tokens off;\n  listen 8088${host.builtIn ? " default_server" : ""};\n  ${httpsEnabled && host.https.enabled ? `listen 8443 ssl${host.builtIn ? " default_server" : ""};\n  ssl_certificate /etc/vhostra/certificates/current/server.pem;\n  ssl_certificate_key /etc/vhostra/certificates/current/server.key;\n  ssl_protocols TLSv1.2 TLSv1.3;` : ""}\n  server_name ${[host.hostname, ...host.aliases].join(" ")};\n  ${httpsEnabled && httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true ? `if ($scheme = http) { return 301 https://${host.hostname}${httpsPortSuffix(httpsPort)}$request_uri; }` : ""}\n  client_max_body_size 65m;\n  add_header X-Vhostra-Site "${host.id}" always;\n  proxy_hide_header X-Vhostra-Site;\n  root ${container};\n  index ${(host.indexFiles ?? ["index.php", "index.html"]).join(" ")};\n  access_log /var/log/vhostra/sites/${host.id}/access.log;\n  error_log /var/log/vhostra/sites/${host.id}/error.log;\n  location ~ /\\. { deny all; }\n  # Vhostra managed WordPress-compatible front controller. Unsupported .htaccess directives remain reported in the neutral model.\n  location / { try_files $uri $uri/ ${host.rewriteEnabled === false ? "=404" : "/index.php?$query_string"}; }\n  location ~ \\.php(?:/|$) { fastcgi_split_path_info ^(.+?\\.php)(/.*)$; try_files $fastcgi_script_name =404; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param PATH_INFO $fastcgi_path_info; fastcgi_param HTTPS $https; fastcgi_param PHP_VALUE "error_log=/var/log/vhostra/sites/${host.id}/error.log"; fastcgi_pass 127.0.0.1:8089; }\n}\n`).join("\n")}`;
 }
 function openLiteSpeedConfig(
     mounts: Array<{
@@ -3033,9 +3641,15 @@ function openLiteSpeedVirtualHosts(
 function openLiteSpeedSiteConfig(
     host: AppState["virtualHosts"][number],
     container: string,
+    httpsAvailable = true,
+    httpsPort = 443,
 ) {
-    return `phpIniOverride {\n  php_admin_flag log_errors on\n  php_admin_value error_log /var/log/vhostra/sites/${host.id}/error.log\n}\ndocRoot ${container}/\nerrorlog /var/log/vhostra/sites/${host.id}/error.log {\n  useServer 0\n  logLevel WARN\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\naccesslog /var/log/vhostra/sites/${host.id}/access.log {\n  useServer 0\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\nindex {\n  indexFiles ${(host.indexFiles ?? ["index.php", "index.html"]).join(",")}\n}\nrewrite {\n  enable ${host.rewriteEnabled === false ? "0" : "1"}\n  autoLoadHtaccess ${host.rewriteEnabled === false ? "0" : "1"}\n}\ncontext / {\n  allowBrowse 1\n  location $DOC_ROOT/\n  extraHeaders set X-Vhostra-Site ${host.id}\n}\naccessControl {\n  deny\n  allow *\n}\n`;
+    const redirect = httpsAvailable && host.https.enabled && host.https.redirectHttpToHttps === true
+        ? `  RewriteCond %{SERVER_PORT} 8088\n  RewriteRule ^(.*)$ https://${host.hostname}${httpsPortSuffix(httpsPort)}/$1 [R=301,L]\n`
+        : '';
+    return `phpIniOverride {\n  php_admin_flag log_errors on\n  php_admin_value error_log /var/log/vhostra/sites/${host.id}/error.log\n}\ndocRoot ${container}/\nerrorlog /var/log/vhostra/sites/${host.id}/error.log {\n  useServer 0\n  logLevel WARN\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\naccesslog /var/log/vhostra/sites/${host.id}/access.log {\n  useServer 0\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\nindex {\n  indexFiles ${(host.indexFiles ?? ["index.php", "index.html"]).join(",")}\n}\nrewrite {\n  enable ${host.rewriteEnabled === false ? "0" : "1"}\n  autoLoadHtaccess ${host.rewriteEnabled === false ? "0" : "1"}\n${redirect}}\ncontext / {\n  allowBrowse 1\n  location $DOC_ROOT/\n  extraHeaders set X-Vhostra-Site ${host.id}\n}\naccessControl {\n  deny\n  allow *\n}\n`;
 }
+const httpsPortSuffix = (port: number) => port === 443 ? '' : `:${port}`;
 
 function singleRuntimeComposeYaml(
     state: AppState,
@@ -3058,6 +3672,7 @@ services:
       labels:
         com.vhostra.managed: "true"
         com.vhostra.purpose: "runtime-image"
+        com.vhostra.runtime.base: "almalinux-10.3"
     image: ${q(imageName)}
     labels:
       ${managedLabel.split("=").map(q).join(": ")}
@@ -3095,6 +3710,7 @@ services:
       - ${q(`${layout.runtime.php}:/etc/vhostra/php:ro`)}
       - ${q(`${layout.runtime.memcached}/memcached.conf:/etc/vhostra/memcached.conf:ro`)}
       - ${q(`${layout.runtime.redis}/redis.conf:/etc/redis/vhostra.conf:ro`)}
+      - ${q(`${layout.runtime.redis}/data:/var/lib/redis`)}
       - ${q(`${layout.runtime.apache}:/etc/vhostra/apache:ro`)}
       - ${q(`${layout.runtime.nginx}:/etc/vhostra/nginx:ro`)}
       - ${q(`${layout.certificates.directory}:/etc/vhostra/certificates`)}
@@ -3164,7 +3780,7 @@ async function executePrivateInput(command: string, args: string[], input: strin
         child.stderr.resume(); child.stdin.on('error', () => {});
         const timer = setTimeout(() => child.kill('SIGTERM'), 30000);
         child.once('error', () => { clearTimeout(timer); reject(new Error('The PHP database access check could not start.')); });
-        child.once('close', code => { clearTimeout(timer); code === 0 ? resolve(output) : reject(new Error('The PHP database access check could not complete.')); });
+        child.once('close', code => { clearTimeout(timer); code === 0 ? resolve(output) : reject(new Error(`The PHP database access check could not complete (process exit code ${code ?? 'unknown'}).`)); });
         child.stdin.end(input);
     });
 }

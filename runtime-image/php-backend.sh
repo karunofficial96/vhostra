@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 version="${VHOSTRA_LSPHP_VERSION:?}"
-minor="${version%?}.${version#?}"
-# Apache and Nginx speak FastCGI to this selected normal PHP-FPM package.
-# OpenLiteSpeed runs matching LSPHP through LSAPI instead.
-exec "/usr/sbin/php-fpm${minor}" --nodaemonize --fpm-config "/etc/php/${minor}/fpm/php-fpm.conf"
+# Apache and Nginx speak FastCGI to the matching Remi PHP-FPM package.
+# OpenLiteSpeed runs the same PHP release through its separate LSPHP package.
+exec "/opt/remi/php${version}/root/usr/sbin/php-fpm" --nodaemonize --fpm-config "/etc/opt/remi/php${version}/php-fpm.conf"

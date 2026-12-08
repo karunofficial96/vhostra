@@ -341,19 +341,29 @@ user-data directory:
 ```sh
 node test/migration-runtime.mjs
 node test/servers-runtime.mjs
+node test/persistent-runtime.mjs # imports WordPress and creates an isolated Laravel fixture
 env -u ELECTRON_RUN_AS_NODE node_modules/.bin/electron test/tray.electron.mjs
 ```
 
 Build the Electron output before running these checks. The tray harness is a
 native macOS check. Runtime checks require Docker and remove their own test
-containers and networks when finished.
+containers and networks when finished. `persistent-runtime.mjs` also downloads
+the public WordPress fixture and Composer dependencies into temporary test
+directories; it never uses the live Vhostra profile or Site data.
 
-When the configured HTTPS port is available, the managed runtime creates a local
-self-signed certificate for localhost and the configured site names, and serves
-HTTPS through the selected web server’s native TLS listener. Keys stay in the local private certificate
-directory. Vhostra does not change system certificate trust; browsers require
-user-managed trust for these local certificates. An occupied HTTPS port disables
-only the TLS listener and reports its owner while HTTP continues.
+When the configured HTTPS port is available, the managed runtime creates a
+per-installation local certificate authority and SAN certificates for localhost
+and configured Site names, then serves HTTPS through the selected web server’s
+native TLS listener. Private keys stay in Vhostra’s local certificate directory
+with restrictive permissions. Certificates renew at runtime startup when 30 days
+or less remain; replacements are staged, validated, and activated atomically,
+and a failed renewal retains the previous certificate. The Site panel can request
+device trust through Vhostra’s explicit confirmation flow and can remove only
+Vhostra’s own root. macOS current-user login-keychain install, status verification,
+and removal were accepted in an isolated test profile. Windows and Linux native
+trust flows still need platform acceptance; browsers with independent certificate
+stores may require a separate trust step. An occupied HTTPS port disables only
+the TLS listener and reports its owner while HTTP continues.
 
 Apache and Nginx now handle the selected public HTTP listener inside the same
 runtime. OpenLiteSpeed uses the selected LSPHP through LSAPI. Apache and Nginx use the matching normal PHP-FPM package over a container-loopback FastCGI listener. Each implementation loads its own selected-version extensions; a module active in one SAPI is not reported as active in another.
@@ -440,6 +450,12 @@ OpenLiteSpeed validation treats a strictly warning-only exit status 1 as reviewa
 
 ## Independent persistent MariaDB
 
+`vhostra-mariadb` now uses the same AlmaLinux 10.3 minimal base as web/PHP and
+the official MariaDB EL10 RPM repository. Existing Debian-backed profiles
+require the explicit isolated logical migration described in
+[AlmaLinux MariaDB runtime](docs/almalinux-mariadb.md). The original raw data,
+image configuration and verified backup are retained for recovery.
+
 `vhostra-mariadb` uses a purpose-built `vhostra-mariadb:build-…` image based on the official MariaDB image for the datadir's recorded series (new profiles: 11.8). The existing profile's datadir records 11.8.6. Supported recorded series are 10.6, 10.11, 11.4 and 11.8; unknown/missing legacy version metadata is refused for recovery with the original server, rather than reset or implicitly upgraded. The image contains MariaDB, tiny socat bridges and bounded log rotation; it does not duplicate web servers/PHP. Test profiles use their own scoped container/network names.
 
 The existing platform-selected local application-data root remains authoritative:
@@ -450,6 +466,8 @@ The existing platform-selected local application-data root remains authoritative
 - `backups` / explicitly selected SQL destinations: intentional recovery exports.
 
 Web/PHP connects over a Vhostra-owned internal Docker network using the stable `vhostra-mariadb` alias. Its tiny loopback TCP and Unix-socket listeners let ordinary mysqli/PDO/WordPress use `localhost`, `localhost:3306` or `127.0.0.1`. The DB-side TCP-to-socket gateway preserves localhost-account matching without rewriting stored grants. phpMyAdmin keeps its backend-managed local automatic authentication. Database root credentials do not enter renderer state or URLs. Optional external clients retain the existing intentional port setting, bound only to host loopback.
+
+The Site panel includes a Site-scoped command line. Each submitted command runs in a disposable resource-limited container with only that Site's document root mounted and the non-root file owner; PHP, Composer 2.11.3 and signed WP-CLI 3.0.1 use the selected PHP version. Commands are never run automatically. Composer/WP-CLI network activity occurs only when the user submits a command. The runner is a one-command session rather than a persistent interactive terminal. Vhostra does not bundle Node.js; Tailwind/Vite assets need a separate Node installation. See [AlmaLinux runtime and framework tooling](docs/almalinux-runtime.md) for verification and current platform limitations.
 
 Host persistence is separate from backup. Database Export streams a logical SQL dump (tables, routines, triggers and events) and atomically replaces the chosen file only after success; Import streams from disk and reports success only on command completion. Selected-database exports do not claim to include all server users/roles/grants. Export those administratively for a full server recovery plan. A live copied datadir is not the sole recovery backup. SQL failure messages omit echoed statements/literals; the renderer never loads a dump into memory.
 

@@ -91,7 +91,7 @@ test('extension removal refuses package plans that remove dependencies', async (
   runtime.snapshot = { state: 'running', message: 'running', services: ['runtime'], updatedAt: '' }
   runtime.availablePhpPackages = async () => ['igbinary']
   let purged = false
-  runtime.compose = async args => { if (args.at(-1).includes('--simulate')) return 'Remv lsphp83-igbinary\nRemv lsphp83-redis\n'; if (args.at(-1).includes('purge -y')) purged = true; return '' }
+  runtime.compose = async args => { if (args.at(-1).includes('--assumeno')) return 'Removing:\n php83-php-igbinary x86_64 1.0\nRemoving dependent packages:\n lsphp83-redis x86_64 1.0\n'; if (args.at(-1).includes('remove -y')) purged = true; return '' }
   await assert.rejects(runtime.managePhpExtension('igbinary', 'remove'), /other installed packages depend/)
   assert.equal(purged, false); await runtime.operation; runtime.dispose()
 })

@@ -80,3 +80,10 @@ test('backup account export preserves single-column and historical two-column SH
  runtime.databaseCompose=async args=>args.at(-1).includes('SELECT HEX(User)')?`${Buffer.from('fixture_user').toString('hex')}\t${Buffer.from('localhost').toString('hex')}\tN\n`:''
  await assert.rejects(runtime.backupAccounts(),/authentication configuration/)
 }))
+test('MariaDB built-in PUBLIC role is never created or dropped during backup restore',()=>fixture(async({runtime})=>{
+ const grant='GRANT USAGE ON *.* TO PUBLIC';const calls=[]
+ runtime.databaseCompose=async args=>{const sql=args.at(-1);calls.push(sql);if(sql.includes('SELECT HEX(User)'))return `${Buffer.from('PUBLIC').toString('hex')}\t\tY\n`;if(sql.startsWith('SHOW GRANTS FOR'))return `${grant}\n`;return ''}
+ const accounts=await runtime.backupAccounts();assert.equal(accounts.length,1);assert.equal(accounts[0].role,true);assert.equal(accounts[0].create,'');assert.deepEqual(accounts[0].grants,[grant])
+ calls.length=0;await runtime.restoreBackupAccounts(accounts,false);assert.ok(calls.includes(`${grant};`));assert.doesNotMatch(calls.join('\n'),/CREATE ROLE|DROP ROLE/)
+ calls.length=0;await runtime.removeBackupAccounts(accounts);assert.equal(calls.length,0)
+}))

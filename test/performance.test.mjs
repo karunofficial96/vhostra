@@ -18,7 +18,7 @@ test('build identity includes meaningful build inputs and is shared by candidate
   state.settings.selectedWebServer='apache'; state.settings.optionalServices.redis=true; state.settings.ports.http++
   await runtime.generate(state); assert.equal(runtime.imageName,first)
   state.settings.php.extensions.push('apcu'); await runtime.generate(state); assert.notEqual(runtime.imageName,first)
-  const commands=[]; runtime.compose=async args=>{commands.push(args);return ''}; runtime.docker=async args=>args[1]==='inspect' ? JSON.stringify([{Config:{Labels:{'com.vhostra.managed':'true','com.vhostra.purpose':'runtime-image'}}}]) : 'existing-image-id'
+  const commands=[]; runtime.compose=async args=>{commands.push(args);return ''}; runtime.docker=async args=>args[0]==='run' ? 'avx avx2 bmi1 bmi2 fma lzcnt movbe popcnt sse4_1 sse4_2' : args[1]==='inspect' ? JSON.stringify([{Config:{Labels:{'com.vhostra.managed':'true','com.vhostra.purpose':'runtime-image'}}}]) : 'existing-image-id'
   await runtime.upCompatibleImage(); assert.deepEqual(commands,[['up','--detach','--no-build','--pull','never','--no-deps','runtime']])
  } finally { runtime.dispose();candidate.dispose();await rm(root,{recursive:true,force:true}) }
 })
@@ -76,8 +76,8 @@ test('enabling an installed PHP extension never refreshes package indexes or rei
  runtime.configureRuntimePhpExtension=async(_php,id,enabled)=>{assert.equal(id,'apcu');assert.equal(enabled,true)}
  runtime.listPhpExtensions=async()=>[{id:'apcu',installed:true,enabled:true}]
  runtime.refresh=async()=>runtime.current()
- const commands=[];runtime.compose=async args=>{commands.push(args);return args.at(-1).includes('dpkg-query')?'installed':''}
- try { await runtime.managePhpExtension('apcu','enable');await runtime.operation;assert.equal(commands.some(args=>args.some(value=>value.includes('apt-get'))),false) }
+ const commands=[];runtime.compose=async args=>{commands.push(args);return args.at(-1).includes('rpm -q')?'installed':''}
+ try { await runtime.managePhpExtension('apcu','enable');await runtime.operation;assert.equal(commands.some(args=>args.some(value=>/^dnf (?:install|remove)/.test(value))),false) }
  finally { runtime.dispose(); await new Promise(resolve=>server.close(resolve)) }
 })
 test('database cache retains two recent builds and protects referenced or foreign-tagged images', async()=>{

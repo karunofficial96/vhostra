@@ -1,7 +1,7 @@
 import { previewMatches } from './site-url.js'
 import { fingerprint, siteDefinition, differences, type RestoreChoices } from './reconciliation.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, promises as fs, readFileSync } from 'node:fs'
+import { createReadStream, existsSync, lstatSync, promises as fs, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { importedMetadata, type NativeImportPreview } from './config-import.js'
 
@@ -16,17 +16,65 @@ export type CloseBehavior = 'keep-services' | 'stop-services' | 'minimize-to-tra
 export interface Settings { schemaVersion: 1; selectedWebServer: WebServer; selectedPhpVersion: PhpVersion; optionalServices: { redis: boolean; memcached: boolean }; php: { extensions: string[]; disabledExtensions: string[]; opcacheEnabled: boolean; cwebpEnabled: boolean }; startup: { launchAtLogin: boolean; serviceStartMode: ServiceStartMode; closeBehavior: CloseBehavior }; ports: ServicePorts }
 export interface OnboardingState { themeSaved?: boolean; restoredServices?: { redis: boolean; memcached: boolean }; ready?: boolean; completed: boolean; theme: 'light' | 'dark' | 'system'; server: WebServer; php: PhpVersion; cache: 'none' | 'redis' | 'memcached' }
 export interface Screenshot { url?: string; identity?: string; cacheFile: string; capturedAt: string; source: 'automatic' | 'manual' }
-export const runtimeDocumentRoot = (host: Pick<VirtualHost, 'id' | 'builtIn'>) => host.builtIn === 'localhost' ? '/var/www/html' : `/var/www/vhostra/${host.id}`
+export const runtimeDocumentRoot = (host: Pick<VirtualHost, 'id' | 'builtIn' | 'runtimeDocumentRoot'>) => {
+  if (host.builtIn === 'localhost') return '/var/www/html'
+  const root = `/var/www/vhostra/${host.id}`
+  // Laravel's public/ is the web root while its project root remains mounted
+  // at the Site path so index.php can resolve ../vendor and ../bootstrap.
+  return host.runtimeDocumentRoot === `${root}/public` ? `${root}/public` : root
+}
 export const siteLogPaths = (layout: StoreLayout, id: string) => ({ access: path.join(layout.logs, 'sites', id, 'access.log'), error: path.join(layout.logs, 'sites', id, 'error.log') })
 export interface Site { id: string; name: string; documentRoot: string; url: string; vhostId: string; configuration?: VirtualHost; framework?: string; database?: { name: string; importExpected: boolean; ready: boolean }; screenshot?: Screenshot; builtIn?: 'localhost'; createdAt: string; updatedAt: string }
-export interface VirtualHost { id: string; hostname: string; aliases: string[]; /** Absolute HOST document root; never container storage. */ documentRoot: string; runtimeDocumentRoot?: string; https: { enabled: boolean }; rewriteEnabled: boolean; redirects: []; rewrites: []; headers: []; logs: { access: boolean; error: boolean; paths?: { access: string; error: string } }; indexFiles?: string[]; source?: { server: WebServer | 'litespeed-enterprise'; path: string; importedAt: string; raw?: string; status: string; warnings: string[] }; preservedDirectives?: string[]; builtIn?: 'localhost' }
+export interface VirtualHost { id: string; hostname: string; aliases: string[]; /** Absolute HOST document root; never container storage. */ documentRoot: string; runtimeDocumentRoot?: string; https: { enabled: boolean; redirectHttpToHttps?: boolean }; rewriteEnabled: boolean; redirects: []; rewrites: []; headers: []; logs: { access: boolean; error: boolean; paths?: { access: string; error: string } }; indexFiles?: string[]; source?: { server: WebServer | 'litespeed-enterprise'; path: string; importedAt: string; raw?: string; status: string; warnings: string[] }; preservedDirectives?: string[]; builtIn?: 'localhost' }
 export interface AppState { settings: Settings; sites: Site[]; virtualHosts: VirtualHost[] }
+
+async function detectLaravelProject(documentRoot: string) {
+  try {
+    const paths = ['artisan', 'public/index.php', 'vendor/autoload.php']
+    await Promise.all(paths.map(name => fs.access(path.join(documentRoot, name))))
+    return true
+  } catch { return false }
+}
 
 export interface StoreLayout {
   root: string; settings: string; sites: string; virtualHosts: string; screenshots: string; exports: string; backups: string
   configuration: { source: string; custom: string; imported: string; generated: string }
   runtime: { apache: string; nginx: string; openLiteSpeed: string; php: string; mariaDb: string; phpMyAdmin: string; redis: string; memcached: string }
   certificates: { directory: string; public: string; private: string }; persistentData: { mariaDb: string }; logs: string
+}
+
+/** Locate both the active MariaDB data directory and any retained migration
+ * generations. Only direct, app-owned directories are returned. */
+export function mariaDbStoragePaths(layout: StoreLayout): string[] {
+  const dataRoot = path.dirname(layout.persistentData.mariaDb)
+  const paths = new Set<string>([layout.persistentData.mariaDb])
+  try {
+    for (const name of readdirSync(dataRoot)) {
+      if (name === 'mariadb' || /^mariadb-alma10-[a-f0-9]{16}$/.test(name)) {
+        const target = path.join(dataRoot, name)
+        if (lstatSync(target).isDirectory() && !lstatSync(target).isSymbolicLink()) paths.add(target)
+      }
+    }
+  } catch { /* Fresh profile. */ }
+  try {
+    const pointer = JSON.parse(readFileSync(path.join(layout.runtime.mariaDb, 'active-data.json'), 'utf8'))
+    if (typeof pointer.relativePath === 'string' && !path.isAbsolute(pointer.relativePath)) {
+      const target = path.resolve(layout.root, pointer.relativePath)
+      if (target.startsWith(path.resolve(dataRoot) + path.sep) && paths.has(target)) paths.add(target)
+    }
+  } catch { /* The default data path is active. */ }
+  return [...paths]
+}
+export function activeMariaDbDataPath(layout: StoreLayout): string {
+  const marker = path.join(layout.runtime.mariaDb, 'active-data.json')
+  try {
+    const pointer = JSON.parse(readFileSync(marker, 'utf8'))
+    if (typeof pointer.relativePath === 'string' && !path.isAbsolute(pointer.relativePath)) {
+      const target = path.resolve(layout.root, pointer.relativePath)
+      if (mariaDbStoragePaths(layout).includes(target)) return target
+    }
+  } catch { /* The default data path is active. */ }
+  return layout.persistentData.mariaDb
 }
 
 export const defaultServicePorts: ServicePorts = { http: 80, https: 443, mariadb: 3306, redis: 6379, memcached: 11211, phpMyAdmin: 9080 }
@@ -185,8 +233,9 @@ export class VhostraStore {
     await this.assertAvailableHostnames([new URL(input.url).hostname, ...(input.aliases ?? [])])
     if (input.vhostId && (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.vhostId) || (await this.getState()).virtualHosts.some(host => host.id === input.vhostId))) throw new Error('Invalid or already allocated Site log identifier.')
     const now = new Date().toISOString(); const id = randomUUID(); const vhostId = input.vhostId ?? randomUUID(); const hostname = new URL(input.url).hostname
-    const site: Site = { id, vhostId, name: input.name.trim(), documentRoot: input.documentRoot, url: input.url, ...(input.framework?.trim() ? { framework: input.framework.trim() } : {}), ...(input.database?.name ? { database: { name: input.database.name, importExpected: input.database.importExpected, ready: !input.database.importExpected } } : {}), createdAt: now, updatedAt: now }
-    const vhost: VirtualHost = { id: vhostId, hostname, aliases: this.validateAliases(input.aliases ?? []), documentRoot: input.documentRoot, https: { enabled: new URL(input.url).protocol === 'https:' }, rewriteEnabled: true, redirects: [], rewrites: [], headers: [], logs: { access: true, error: true, paths: siteLogPaths(this.layout, vhostId) }, runtimeDocumentRoot: `/var/www/vhostra/${vhostId}` }
+    const isLaravel = await detectLaravelProject(input.documentRoot)
+    const site: Site = { id, vhostId, name: input.name.trim(), documentRoot: input.documentRoot, url: input.url, ...(input.framework?.trim() ? { framework: input.framework.trim() } : isLaravel ? { framework: 'laravel' } : {}), ...(input.database?.name ? { database: { name: input.database.name, importExpected: input.database.importExpected, ready: !input.database.importExpected } } : {}), createdAt: now, updatedAt: now }
+    const vhost: VirtualHost = { id: vhostId, hostname, aliases: this.validateAliases(input.aliases ?? []), documentRoot: input.documentRoot, https: { enabled: new URL(input.url).protocol === 'https:' }, rewriteEnabled: true, redirects: [], rewrites: [], headers: [], logs: { access: true, error: true, paths: siteLogPaths(this.layout, vhostId) }, runtimeDocumentRoot: `/var/www/vhostra/${vhostId}${isLaravel ? '/public' : ''}` }
     await this.writeSite(site, vhost)
     await this.writeLocalhostWelcome(); return this.getState()
   }
@@ -197,9 +246,11 @@ export class VhostraStore {
     const existingHost = state.virtualHosts.find(host => host.id === current.vhostId)
     await this.assertAvailableHostnames([new URL(input.url).hostname, ...(input.aliases ?? existingHost?.aliases ?? [])], current.vhostId)
     const database = input.database?.name ? { name: input.database.name, importExpected: input.database.importExpected, ready: !input.database.importExpected || Boolean(current.database?.ready && current.database.name === input.database.name && current.database.importExpected) } : undefined
-    const updated: Site = { ...current, name: input.name.trim(), documentRoot: input.documentRoot, url: input.url, database, ...(input.framework?.trim() ? { framework: input.framework.trim() } : { framework: undefined }), updatedAt: new Date().toISOString(), ...(input.url !== current.url || input.documentRoot !== current.documentRoot || JSON.stringify(database) !== JSON.stringify(current.database) ? { screenshot: undefined } : {}) }
+    const isLaravel = await detectLaravelProject(input.documentRoot)
+    const framework = input.framework?.trim() || (isLaravel ? 'laravel' : undefined)
+    const updated: Site = { ...current, name: input.name.trim(), documentRoot: input.documentRoot, url: input.url, database, ...(framework ? { framework } : { framework: undefined }), updatedAt: new Date().toISOString(), ...(input.url !== current.url || input.documentRoot !== current.documentRoot || JSON.stringify(database) !== JSON.stringify(current.database) ? { screenshot: undefined } : {}) }
     const vhost = state.virtualHosts.find(host => host.id === current.vhostId); if (!vhost) throw new Error('Related virtual-host definition not found.')
-    await this.writeSite(updated, { ...vhost, hostname: new URL(input.url).hostname, aliases: input.aliases === undefined ? vhost.aliases : this.validateAliases(input.aliases), documentRoot: input.documentRoot, https: { enabled: new URL(input.url).protocol === 'https:' } })
+    await this.writeSite(updated, { ...vhost, hostname: new URL(input.url).hostname, aliases: input.aliases === undefined ? vhost.aliases : this.validateAliases(input.aliases), documentRoot: input.documentRoot, runtimeDocumentRoot: `/var/www/vhostra/${vhost.id}${isLaravel ? '/public' : ''}`, https: { enabled: new URL(input.url).protocol === 'https:', redirectHttpToHttps: new URL(input.url).protocol === 'https:' && vhost.https.redirectHttpToHttps === true } })
     await this.invalidatePreviews();
     if (!updated.screenshot) await fs.rm(path.join(this.layout.screenshots, `${current.id}.jpg`), { force: true })
     await this.writeLocalhostWelcome(); return this.getState()
@@ -228,6 +279,14 @@ export class VhostraStore {
     const state = await this.getState(); const host = state.virtualHosts.find(item => item.id === id)
     if (!host) throw new Error('Virtual-host definition not found.')
     await this.writeHost({ ...host, rewriteEnabled: enabled })
+    return this.getState()
+  }
+  async setVirtualHostHttpsRedirect(id: string, enabled: boolean) {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid HTTP to HTTPS redirect setting.')
+    const state = await this.getState(); const host = state.virtualHosts.find(item => item.id === id)
+    if (!host) throw new Error('Virtual-host definition not found.')
+    if (enabled && !host.https.enabled) throw new Error('Enable HTTPS for this Site before forcing HTTPS.')
+    await this.writeHost({ ...host, https: { ...host.https, redirectHttpToHttps: enabled } })
     return this.getState()
   }
   importNative(preview: NativeImportPreview, plans: Record<string, string> = {}) { return this.serialize(async () => {
@@ -351,7 +410,7 @@ export class VhostraStore {
       const host = candidate.configuration.virtualHosts.find((host: VirtualHost) => host.id === site.vhostId)
       if (!host || host.documentRoot !== site.documentRoot || new URL(site.url).hostname !== host.hostname) throw new Error('Backup Site and canonical configuration disagree.')
       this.validateSiteInput({ ...site, aliases: host.aliases }, true)
-      if (!Array.isArray(host.aliases) || typeof host.https?.enabled !== 'boolean') throw new Error('Invalid canonical configuration in backup.')
+      if (!Array.isArray(host.aliases) || typeof host.https?.enabled !== 'boolean' || host.https.redirectHttpToHttps !== undefined && typeof host.https.redirectHttpToHttps !== 'boolean' || host.https.redirectHttpToHttps && !host.https.enabled) throw new Error('Invalid canonical configuration in backup.')
       for (const name of [host.hostname, ...host.aliases]) { if (names.has(name.toLowerCase())) throw new Error('Duplicate hostname in backup.'); names.add(name.toLowerCase()) }
       if (host.indexFiles && (!Array.isArray(host.indexFiles) || !host.indexFiles.length || host.indexFiles.length > 16 || host.indexFiles.some((index: unknown) => typeof index !== 'string' || !/^[a-zA-Z0-9_.-]+$/.test(index)))) throw new Error('Invalid backup index filename.')
     }
@@ -447,7 +506,7 @@ export class VhostraStore {
   }
   async assertResetSafe() {
     const state = await this.getState()
-    const targets = [path.dirname(this.layout.runtime.apache), this.layout.persistentData.mariaDb, this.layout.certificates.directory, this.layout.configuration.generated]
+    const targets = [path.dirname(this.layout.runtime.apache), ...mariaDbStoragePaths(this.layout), this.layout.certificates.directory, this.layout.configuration.generated]
     for (const target of targets) {
       const resolved = await fs.realpath(target).catch(() => path.resolve(target))
       const realRoot = await fs.realpath(this.layout.root)
@@ -473,7 +532,7 @@ export class VhostraStore {
       if (keepSites && entry.name === path.basename(this.layout.runtime.mariaDb)) continue
       await fs.rm(path.join(runtimeRoot, entry.name), { recursive: true, force: true })
     }
-    if (!keepSites) for (const target of [this.layout.persistentData.mariaDb, this.layout.certificates.directory]) await fs.rm(target, { recursive: true, force: true })
+    if (!keepSites) for (const target of [...mariaDbStoragePaths(this.layout), this.layout.certificates.directory]) await fs.rm(target, { recursive: true, force: true })
     await this.writeJson(this.layout.settings, keepSites ? { ...defaults, ports: previousPorts } : defaults)
     await this.saveOnboarding({ completed: false, theme: 'system', server: defaults.selectedWebServer, php: defaults.selectedPhpVersion, cache: 'none' })
     // Generated native configuration is reproducible; delete positively owned files only.
@@ -526,7 +585,7 @@ export class VhostraStore {
   }
   private directories() {
     const { configuration, runtime, certificates } = this.layout
-    return { root: this.layout.root, sites: this.layout.sites, virtualHosts: this.layout.virtualHosts, screenshots: this.layout.screenshots, exports: this.layout.exports, backups: this.layout.backups, logs: this.layout.logs, ...configuration, ...runtime, certificates: certificates.directory, publicCertificates: certificates.public, privateCertificates: certificates.private, mariaDbData: this.layout.persistentData.mariaDb }
+    return { root: this.layout.root, sites: this.layout.sites, virtualHosts: this.layout.virtualHosts, screenshots: this.layout.screenshots, exports: this.layout.exports, backups: this.layout.backups, logs: this.layout.logs, ...configuration, ...runtime, certificates: certificates.directory, publicCertificates: certificates.public, privateCertificates: certificates.private, mariaDbData: activeMariaDbDataPath(this.layout) }
   }
   private async migrateUnifiedSites() {
     const legacyFiles = (await fs.readdir(this.layout.virtualHosts)).filter(name => name.endsWith('.json'))

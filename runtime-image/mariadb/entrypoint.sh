@@ -21,6 +21,10 @@ if [ ! -d /var/lib/mysql/mysql ]; then
   mariadb-admin --protocol=socket -uroot shutdown
   wait "$bootstrap"
   trap - EXIT
+  # This marker is written only for datadirs initialized by this AlmaLinux
+  # image. A legacy Debian datadir is never accepted as an initialization.
+  touch /var/lib/mysql/.vhostra-almalinux10
+  chown mysql:mysql /var/lib/mysql/.vhostra-almalinux10
 fi
 # Existing data is used directly. Only a first initialization chowns the tree;
 # the root ownership check also accommodates the historical runtime UID.

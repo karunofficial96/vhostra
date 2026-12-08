@@ -34,7 +34,7 @@ export interface VirtualHost {
   /** Absolute host directory; site trees are never copied into the runtime. */
   documentRoot: string
   runtimeDocumentRoot?: string
-  https: { enabled: boolean; certificateRef?: string }
+  https: { enabled: boolean; certificateRef?: string; redirectHttpToHttps?: boolean }
   rewriteEnabled?: boolean
   redirects: RedirectRule[]
   rewrites: RewriteRule[]
