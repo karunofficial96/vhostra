@@ -87,6 +87,10 @@ try {
     await evaluate(`(()=>{const form=document.querySelector('form');const fields=form.querySelectorAll('input');const set=(input,value)=>{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};set(fields[0],${JSON.stringify(name)});set(fields[1],${JSON.stringify(url)});set(fields[3],${JSON.stringify(root)})})()`)
     await click('Save site')
     await waitFor(`document.body.textContent.includes(${JSON.stringify(name)}) || document.querySelector('#sites-result [role=alert]')?.textContent`)
+    if (!await evaluate(`document.querySelector('#sites-result [role=alert]')?.textContent`)) {
+      await waitFor(`[...document.querySelectorAll('p')].some(item => item.textContent.trim() === ${JSON.stringify(name)})`)
+      assert.equal(await evaluate(`document.querySelector('form')?.textContent.includes('Save site') === true`), false, 'successful Add Site closes its form')
+    }
   }
   await waitFor('document.body.textContent.includes("Dashboard")')
   await nav('Sites')
@@ -107,6 +111,10 @@ try {
   await fillSiteForm({ name: 'Laravel fixture', url: 'laravel-e2e.test', root: roots.laravel })
 
   const normalized = await store.getState()
+  await nav('Dashboard')
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(`${normalized.sites.length} saved locally`)})`)
+  await nav('Sites')
+  await waitFor('document.body.textContent.includes("Host-side definitions")')
   const getSite = name => normalized.sites.find(site => site.name === name)
   assert.equal(getSite('Explicit HTTP').url, 'http://explicit-http.test/')
   assert.equal(getSite('Explicit HTTPS').url, 'https://explicit-https.test/')

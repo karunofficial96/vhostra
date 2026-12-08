@@ -4,7 +4,7 @@ import type { Site } from '../types/domain'
 import { redactProgress } from '../../electron/progress'
 
 type Result = Awaited<ReturnType<NonNullable<Window['vhostra']>['capturePreview']>>
-export function SitePreviewCard({ site, ready, openSite }: { site: Site; ready: boolean; openSite: (url: string) => void }) {
+export function SitePreviewCard({ site, ready, openSite, onRepair }: { site: Site; ready: boolean; openSite: (url: string) => void; onRepair?: () => Promise<void> }) {
   const [preview, setPreview] = useState(site.screenshot)
   const [failedImage, setFailedImage] = useState(false)
   const [result, setResult] = useState<Result | null>(null)
@@ -36,7 +36,7 @@ export function SitePreviewCard({ site, ready, openSite }: { site: Site; ready: 
   const repair = async () => {
     if (busy.current) return
     busy.current = true; setCapturing(true)
-    try { await window.vhostra?.repairSite(site.vhostId) }
+    try { await window.vhostra?.repairSite(site.vhostId); await onRepair?.() }
     catch (error) { setResult({ captured: false, message: 'Site repair could not be completed.', details: redactProgress(String(error)), repair: true }); return }
     finally { busy.current = false; setCapturing(false) }
     await capture(true)
