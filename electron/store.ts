@@ -3,8 +3,8 @@ import { fingerprint, siteDefinition, differences, type RestoreChoices } from '.
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, lstatSync, promises as fs, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { isIP } from 'node:net'
 import { importedMetadata, type NativeImportPreview } from './config-import.js'
+import { normalizeSiteUrlInput } from './site-url-shared.js'
 
 export type WebServer = 'apache' | 'nginx' | 'openlitespeed'
 export type PhpVersion = '8.1' | '8.2' | '8.3' | '8.4' | '8.5'
@@ -238,8 +238,17 @@ export class VhostraStore {
     const isLaravel = await detectLaravelProject(input.documentRoot)
     const site: Site = { id, vhostId, name: input.name.trim(), documentRoot: input.documentRoot, url: input.url, ...(input.framework?.trim() ? { framework: input.framework.trim() } : isLaravel ? { framework: 'laravel' } : {}), ...(input.database?.name ? { database: { name: input.database.name, importExpected: input.database.importExpected, ready: !input.database.importExpected } } : {}), createdAt: now, updatedAt: now }
     const vhost: VirtualHost = { id: vhostId, hostname, aliases: this.validateAliases(input.aliases ?? []), documentRoot: input.documentRoot, https: { enabled: new URL(input.url).protocol === 'https:' }, rewriteEnabled: true, redirects: [], rewrites: [], headers: [], logs: { access: true, error: true, paths: siteLogPaths(this.layout, vhostId) }, runtimeDocumentRoot: `/var/www/vhostra/${vhostId}${isLaravel ? '/public' : ''}` }
+    const record = this.recordPath(this.layout.sites, id)
     await this.writeSite(site, vhost)
-    await this.writeLocalhostWelcome(); return this.getState()
+    try {
+      await this.writeLocalhostWelcome()
+      return await this.getState()
+    } catch (error) {
+      let recovery = ''
+      try { await fs.rm(record) } catch (rollbackError) { recovery = ` The new Site record could not be removed; inspect ${record} before retrying. ${String(rollbackError)}` }
+      try { await this.writeLocalhostWelcome() } catch (rollbackError) { recovery += ` The localhost welcome page may need regeneration: ${String(rollbackError)}` }
+      throw new Error(`Site creation failed${recovery ? ' and rollback was incomplete.' : '; its new definition was rolled back.'} ${error instanceof Error ? error.message : String(error)}${recovery}`)
+    }
   }
   updateSite(input: Pick<Site, 'id' | 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[] }) { return this.serialize(() => this.updateSiteRecord(input)) }
   private async updateSiteRecord(input: Pick<Site, 'id' | 'name' | 'documentRoot' | 'url' | 'framework'> & { database?: { name: string; importExpected: boolean }; aliases?: string[] }) {
@@ -694,14 +703,13 @@ export class VhostraStore {
     return normalized
   }
   static normalizeSiteUrl(value: string) {
-    const input = value.trim()
-    if (!input || /^\/\//.test(input) || /^(?:https?:\/\/){2}/i.test(input) || /^[a-z][a-z0-9+.-]*:\/\//i.test(input) && !/^https?:\/\//i.test(input)) throw new Error('Enter a valid local domain, or a credential-free HTTP or HTTPS URL.')
-    const url = new URL(/^https?:\/\//i.test(input) ? input : `http://${input}`)
-    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) throw new Error('Only credential-free HTTP or HTTPS site URLs can be opened.')
+    const normalized = normalizeSiteUrlInput(value)
+    const url = new URL(normalized)
     const hostname = url.hostname.replace(/^\[|\]$/g, '')
     const validHostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
-    if (!validHostname.test(hostname) && !isIP(hostname)) throw new Error('Enter a valid domain name, such as example.test.')
-    return url.href
+    const ipv6Literal = url.hostname.startsWith('[') && url.hostname.endsWith(']') && hostname.includes(':')
+    if (!validHostname.test(hostname) && !ipv6Literal) throw new Error('Enter a valid domain name, such as example.test.')
+    return normalized
   }
   static validateUrl(value: string) { VhostraStore.normalizeSiteUrl(value) }
   private validateUrl(value: string) { VhostraStore.validateUrl(value) }
