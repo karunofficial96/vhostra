@@ -12,6 +12,11 @@ on:
         required: true
         default: false
         type: boolean
+      gui_only:
+        description: Run the isolated Electron GUI regression without rebuilding the platform matrix
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -35,6 +40,7 @@ jobs:
         run: xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
 
   package:
+    if: inputs.gui_only != true
     strategy:
       fail-fast: false
       matrix:
