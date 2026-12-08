@@ -39,9 +39,11 @@ const fetchSite = (port, hostname, scheme = 'http') => new Promise((resolve, rej
 
 const initialContainers = dockerState()
 let store, runtime, mainWindow, browserWindow, passed = false
-const deadline = setTimeout(() => app.exit(1), 12 * 60_000)
+app.on('will-finish-launching', () => progress('Electron will finish launching'))
+app.on('ready', () => progress('Electron ready event'))
+const deadline = setTimeout(() => { progress('timed out waiting for Electron GUI acceptance'); app.exit(1) }, 12 * 60_000)
 try {
-  progress('starting isolated Electron profile')
+  progress(`starting isolated Electron profile (ready=${app.isReady()})`)
   await app.whenReady()
   progress('Electron ready')
   const { VhostraStore } = await import('../dist-electron/store.js')

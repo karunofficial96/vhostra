@@ -44,7 +44,7 @@ jobs:
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
           test "$(stat -c '%U:%G %a' node_modules/electron/dist/chrome-sandbox)" = 'root:root 4755'
       - name: Run isolated Electron GUI acceptance harness
-        run: xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
+        run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
 
   package:
     if: inputs.gui_only != true
