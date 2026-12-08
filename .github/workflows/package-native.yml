@@ -17,6 +17,23 @@ permissions:
   contents: read
 
 jobs:
+  gui-regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run production build and complete automated test suite
+        run: npm test
+      - name: Run isolated Electron GUI acceptance harness
+        run: xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
+
   package:
     strategy:
       fail-fast: false
@@ -321,7 +338,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: package
+    needs: [package, gui-regression]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

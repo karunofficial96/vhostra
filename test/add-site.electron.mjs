@@ -22,7 +22,11 @@ const availablePort = () => new Promise((resolve, reject) => {
   server.once('error', reject)
   server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(error => error ? reject(error) : resolve(port)) })
 })
-const dockerState = () => execFileSync('docker', ['ps', '-a', '--format', '{{.ID}}\t{{.Names}}\t{{.State}}'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).map(line => line.split('\t')).filter(([, name]) => !name.startsWith(`${scope}-`)).sort(([a], [b]) => a.localeCompare(b))
+const dockerState = () => {
+  const ids = execFileSync('docker', ['ps', '-aq'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+  if (!ids.length) return []
+  return execFileSync('docker', ['inspect', '--format', '{{.Id}}\t{{.Name}}\t{{.State.Status}}\t{{.State.StartedAt}}', ...ids], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).map(line => line.split('\t')).filter(([, name]) => !name.replace(/^\//, '').startsWith(`${scope}-`)).sort(([a], [b]) => a.localeCompare(b))
+}
 const fetchSite = (port, hostname, scheme = 'http') => new Promise((resolve, reject) => {
   const transport = scheme === 'https' ? https : http
   const request = transport.get({ hostname: '127.0.0.1', port, path: '/', headers: { Host: hostname }, ...(scheme === 'https' ? { rejectUnauthorized: false } : {}) }, response => {
@@ -92,6 +96,13 @@ try {
       assert.equal(await evaluate(`document.querySelector('form')?.textContent.includes('Save site') === true`), false, 'successful Add Site closes its form')
     }
   }
+  const submitSiteTwice = async ({ name, url, root }) => {
+    await click('Add site')
+    await waitFor("document.querySelector('form')?.textContent.includes('Save site')")
+    await evaluate(`(()=>{const form=document.querySelector('form');const fields=form.querySelectorAll('input');const set=(input,value)=>{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};set(fields[0],${JSON.stringify(name)});set(fields[1],${JSON.stringify(url)});set(fields[3],${JSON.stringify(root)});form.requestSubmit();form.requestSubmit()})()`)
+    await waitFor(`[...document.querySelectorAll('p')].some(item=>item.textContent.trim()===${JSON.stringify(name)})`)
+    assert.equal(await evaluate("document.querySelector('form')?.textContent.includes('Save site') === true"), false, 'successful double-click submission closes the form')
+  }
   await waitFor('document.body.textContent.includes("Dashboard")')
   await nav('Sites')
   await waitFor('document.body.textContent.includes("Sites")')
@@ -109,6 +120,8 @@ try {
   await fillSiteForm({ name: 'Uppercase and whitespace', url: '  UPPER.TEST  ', root: roots.upper })
   await fillSiteForm({ name: 'WordPress fixture', url: 'wordpress-e2e.test', root: roots.wp })
   await fillSiteForm({ name: 'Laravel fixture', url: 'laravel-e2e.test', root: roots.laravel })
+  await submitSiteTwice({ name: 'Double submission fixture', url: 'double-submit-e2e.test', root: roots.http })
+  assert.equal((await store.getState()).sites.filter(site => new URL(site.url).hostname === 'double-submit-e2e.test').length, 1, 'in-flight duplicate submission is ignored')
 
   const normalized = await store.getState()
   await nav('Dashboard')
@@ -168,14 +181,53 @@ try {
     await probe('explicit-https.test', 'explicit-https-ok', 'https')
     console.log(`${server}: HTTP/HTTPS host routing and browser-relevant responses passed.`)
   }
+  const rendererLoadCount = { value: 0 }
+  mainWindow.webContents.on('did-start-loading', () => { rendererLoadCount.value++ })
 
   browserWindow = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: `vhostra-add-site-e2e-${process.pid}` } })
   const browserSession = browserWindow.webContents.session
   browserSession.webRequest.onBeforeSendHeaders({ urls: [`http://127.0.0.1:${ports.http}/*`] }, (details, callback) => callback({ requestHeaders: { ...details.requestHeaders, Host: 'testsite.test' } }))
   await browserWindow.loadURL(`http://127.0.0.1:${ports.http}/`)
   assert.match(await browserWindow.webContents.executeJavaScript('document.body.innerText'), /bare-domain-ok/, 'Chromium renders the Add Site domain through the selected web server')
-  assert.equal(JSON.parse(beforeStart).sites.length, (await store.getState()).sites.length)
-  console.log('PASS real Electron Add Site UI/IPC, isolated Docker runtime, three web servers, HTTP/HTTPS, static/PHP framework fixtures, duplicate/invalid rejection, and retryable runtime failure.')
+
+  const editedName = 'Bare domain edited in UI'
+  await evaluate(`(()=>{const button=document.querySelector('[aria-label="Edit Bare domain UI regression"]');if(!button)throw Error('Missing Edit action');button.click()})()`)
+  await waitFor("document.querySelector('form')?.textContent.includes('Edit site')")
+  await evaluate(`(()=>{const input=document.querySelector('form input');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(input,${JSON.stringify(editedName)});input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('form button[type=submit]').click()})()`)
+  await waitFor(`[...document.querySelectorAll('p')].some(item=>item.textContent.trim()===${JSON.stringify(editedName)})`)
+  assert.equal((await store.getState()).sites.some(site => site.name === editedName), true, 'Edit Site updates authoritative state and the visible list immediately')
+
+  await evaluate(`(()=>{const section=document.querySelector('section[aria-label="Local HTTPS"]');const checkbox=section?.querySelector('input[type=checkbox]');if(!checkbox)throw Error('Missing HTTPS control');if(checkbox.checked)checkbox.click()})()`)
+  await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===false)`)
+  assert.equal(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').checked`), false, 'disabling HTTPS updates the rendered control')
+  await evaluate(`(()=>document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').click())()`)
+  await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===true)`)
+  assert.equal(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').checked`), true, 'enabling HTTPS updates the rendered control')
+  await evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent.trim()==='Renew certificate');if(!button)throw Error('Missing Renew certificate action');button.click()})()`)
+  await waitFor("[...document.querySelectorAll('[role=status]')].some(item=>item.textContent.includes('Local certificate renewed and validated.'))")
+  assert.match(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"]').textContent`), /Device trust:/, 'certificate trust status is rendered after renewal')
+
+  await evaluate('window.confirm = () => true')
+  await evaluate(`(()=>{const button=document.querySelector('[aria-label="Remove Explicit HTTP"]');if(!button)throw Error('Missing Remove action');button.click()})()`)
+  await waitFor(`!document.querySelector('[aria-label="Edit Explicit HTTP"]')`)
+  assert.equal((await store.getState()).sites.some(site => site.name === 'Explicit HTTP'), false, 'Remove Site updates authoritative state and the visible list immediately')
+  assert.equal(await evaluate(`document.querySelector('#sites-result [role=status]')?.textContent.includes('Site removed successfully.')`), true, 'successful removal displays completion feedback')
+
+  const repairCount = await evaluate(`[...document.querySelectorAll('button')].filter(item=>item.textContent.trim()==='Repair Site').length`)
+  assert.ok(repairCount > 0, 'Repair Site actions remain available in the UI')
+  const priorNotice = await evaluate(`document.querySelector('#sites-result [role=status]')?.textContent ?? ''`)
+  await evaluate(`(()=>[...document.querySelectorAll('button')].find(item=>item.textContent.trim()==='Repair Site').click())()`)
+  await waitFor(`document.querySelector('#sites-result [role=status]')?.textContent.length > 0 && document.querySelector('#sites-result [role=status]').textContent !== ${JSON.stringify(priorNotice)}`)
+  assert.ok((await store.getState()).sites.some(site => site.name === editedName), 'repair refresh retains the authoritative site state')
+
+  await nav('Dashboard')
+  const expectedCount = (await store.getState()).sites.length
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(`${expectedCount} saved locally`)})`)
+  assert.equal(await evaluate(`document.body.textContent.includes(${JSON.stringify(editedName)})`), true, 'Dashboard immediately reflects the edited site')
+  assert.equal(app.getAllWindows().includes(mainWindow), true, 'site actions do not reload the Electron application window')
+  assert.equal(rendererLoadCount.value, 0, 'site management does not reload the application renderer')
+  assert.equal((await store.getState()).sites.length, JSON.parse(beforeStart).sites.length - 1, 'only the explicitly deleted synthetic site was removed')
+  console.log('PASS real Electron Add/Edit/Remove/Repair UI refresh, Dashboard count, HTTPS enable/disable/renewal status, isolated Docker runtime, three web servers, HTTP/HTTPS, static/PHP fixtures, duplicate/invalid rejection, and retryable failure.')
   passed = true
 } catch (error) {
   console.error(error)
