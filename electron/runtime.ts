@@ -618,11 +618,19 @@ export class DockerRuntimeController {
                             await fs.copyFile(source, path.join(candidateLayout.runtime.mariaDb, file));
                             await fs.chmod(path.join(candidateLayout.runtime.mariaDb, file), file === "vhostra.cnf" ? 0o600 : 0o600);
                         }
-                        const http = await this.findAvailablePort(30000);
-                        const phpMyAdmin = await this.findAvailablePort(http);
+                        // During an OS migration the source runtime is already
+                        // stopped, so validate the candidate on the exact host
+                        // ports that will be used after promotion. This catches
+                        // Docker Desktop/host port publication differences
+                        // before a migrated database is promoted. Ordinary
+                        // server/PHP switches keep isolated temporary ports so
+                        // the working runtime can stay online during validation.
+                        const migrationCandidate = runtimeMigration || databaseMigration;
+                        const http = migrationCandidate ? state.settings.ports.http : await this.findAvailablePort(30000);
+                        const phpMyAdmin = migrationCandidate ? state.settings.ports.phpMyAdmin : await this.findAvailablePort(http);
                         const mariadb =
                             await this.findAvailablePort(phpMyAdmin);
-                        const https = await this.findAvailablePort(mariadb);
+                        const https = migrationCandidate ? state.settings.ports.https : await this.findAvailablePort(mariadb);
                         const candidateState: AppState = {
                             ...state,
                             sites: candidateSites,
@@ -651,6 +659,7 @@ export class DockerRuntimeController {
                             undefined,
                             databaseMetadata.version.match(/^(\d+\.\d+)\./)?.[1],
                         );
+                        candidate.httpsWarning = this.httpsWarning;
                         if (candidate.databaseNetwork === this.databaseNetwork)
                             throw new Error("Candidate MariaDB network was not isolated from the working database.");
                         candidate.subscribe(() => {
