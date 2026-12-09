@@ -112,7 +112,7 @@ try {
   const projectOwner = await stat(project)
   const ownerResult = await runtime.runSiteCommand(siteId, 'id -u && id -g')
   assert.equal(ownerResult.exitCode, 0, ownerResult.output)
-  assert.deepEqual(ownerResult.output.trim().split(/\s+/), [String(projectOwner.uid), String(projectOwner.gid)])
+  assert.deepEqual(ownerResult.stdout.trim().split(/\s+/), [String(projectOwner.uid), String(projectOwner.gid)])
   assert.deepEqual(siteCliContainers(), initialCliContainers, 'Site command containers are removed after success')
   const command = async (text, expected) => {
     const result = await runtime.runSiteCommand(siteId, text)
