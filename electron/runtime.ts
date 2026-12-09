@@ -394,6 +394,10 @@ export class DockerRuntimeController {
                         await this.reassignManagedDirectory(runtimeImage, this.layout.certificates.directory);
                 }
                 await this.docker(["rm", "--force", ...ids]);
+            } else if (!keepSites && typeof process.getuid === "function"
+                && await fs.lstat(this.layout.certificates.directory).catch(() => null)) {
+                runtimeImage = await this.managedImageFromCompose(this.composeFile, "runtime-image");
+                await this.reassignManagedDirectory(runtimeImage, this.layout.certificates.directory);
             }
             if (!keepSites) {
                 if (typeof process.getuid === "function") {
@@ -409,6 +413,19 @@ export class DockerRuntimeController {
                             throw new Error("Reset refused: MariaDB data mount does not match the selected managed data directory.");
                         await this.databaseCompose(["stop", "mariadb"]);
                         await this.reassignManagedDirectory(database.Image, this.databaseDataPath);
+                        await this.reassignManagedDirectory(database.Image, path.join(this.layout.logs, "mariadb"));
+                    } else {
+                        const dataPath = this.databaseDataPath;
+                        if (await fs.lstat(dataPath).catch(() => null)) {
+                            const all = (await this.docker(["ps", "--all", "--quiet"])).trim().split(/\s+/).filter(Boolean);
+                            if (all.length) for (const row of JSON.parse(await this.docker(["inspect", ...all]))) {
+                                if (row.Mounts?.some((mount: { Source: string; Destination: string }) => mount.Destination === "/var/lib/mysql" && path.resolve(mount.Source) === path.resolve(dataPath)))
+                                    throw new Error("Reset refused: an unverified container still mounts the managed MariaDB data directory.");
+                            }
+                            const databaseImage = await this.managedImageFromCompose(path.join(this.databaseRoot, "compose.yml"), "mariadb-image");
+                            await this.reassignManagedDirectory(databaseImage, dataPath);
+                            await this.reassignManagedDirectory(databaseImage, path.join(this.layout.logs, "mariadb"));
+                        }
                     }
                 }
                 await this.removeDatabase();
@@ -547,6 +564,7 @@ export class DockerRuntimeController {
                 let promotionStarted = false;
                 let migrationCompleted = false;
                 let candidateDatabaseDataPath: string | null = null;
+                let candidateDatabaseLogsPath: string | null = null;
                 try {
                     if (runtimeMigration || databaseMigration) {
                         if (sourceRuntimeWasRunning) {
@@ -612,6 +630,7 @@ export class DockerRuntimeController {
                             },
                             logs: path.join(backup, "candidate-logs"),
                         };
+                        candidateDatabaseLogsPath = path.join(candidateLayout.logs, "mariadb");
                         for (const key of ["apache", "nginx", "openLiteSpeed", "php", "redis", "memcached"] as const)
                             await fs.cp(this.layout.runtime[key], candidateLayout.runtime[key], { recursive: true, force: true });
                         if (redisDataDirectory && redisDataDirectory !== "/var/lib/redis")
@@ -818,8 +837,10 @@ export class DockerRuntimeController {
                     candidate?.dispose();
                     if (recoveredOrPromoted && candidateRemoved) {
                         try {
-                            if (typeof process.getuid === "function" && candidate && !databaseMigration)
-                                await candidate.reassignManagedDirectory(candidate.imageName, path.join(backup, "candidate-database-data"));
+                            if (typeof process.getuid === "function" && candidate) {
+                                if (candidateDatabaseLogsPath) await candidate.reassignManagedDirectory(candidate.imageName, candidateDatabaseLogsPath);
+                                if (!databaseMigration) await candidate.reassignManagedDirectory(candidate.imageName, path.join(backup, "candidate-database-data"));
+                            }
                             if ((runtimeMigration || databaseMigration) && migrationCompleted) {
                                 if (!databaseMigration) await fs.rm(path.join(backup, "candidate-database-data"), { recursive: true, force: true });
                                 await fs.writeFile(path.join(backup, "recovery.json"), JSON.stringify({ owner: "vhostra", state: "verified-awaiting-user-removal", image: previousImage,
@@ -3293,8 +3314,19 @@ networks:
         if (details.isSymbolicLink() || !details.isDirectory()) throw new Error("Ownership repair refused an unexpected managed path.");
         const canonical = await fs.realpath(resolved);
         if (!canonical.startsWith(`${root}${path.sep}`)) throw new Error("Ownership repair refused a redirected managed path.");
-        const mountSource = canonical.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        await this.docker(["run", "--rm", "--network", "none", "--mount", `type=bind,source="${mountSource}",target=/vhostra-owned`, "--entrypoint", "/bin/chown", image, "-R", `${process.getuid()}:${process.getgid()}`, "/vhostra-owned"]);
+        // Docker's mount parser is CSV-based. Quote the complete source field
+        // (and double embedded quotes) so spaces/commas stay within this path.
+        const mountSource = canonical.replace(/"/g, '""');
+        await this.docker(["run", "--rm", "--network", "none", "--mount", `type=bind,"source=${mountSource}",target=/vhostra-owned`, "--entrypoint", "/bin/chown", image, "-R", `${process.getuid()}:${process.getgid()}`, "/vhostra-owned"]);
+    }
+    private async managedImageFromCompose(file: string, purpose: "runtime-image" | "mariadb-image") {
+        const prefix = purpose === "runtime-image" ? "vhostra-runtime" : "vhostra-mariadb";
+        const image = (await fs.readFile(file, "utf8")).match(new RegExp(`^\\s*image:\\s*(["']?${prefix}:build-[a-f0-9]{24})["']?\\s*$`, "m"))?.[1]?.replace(/["']/g, "");
+        if (!image) throw new Error("Reset refused: no verified Vhostra image is available to repair managed ownership.");
+        const [row] = JSON.parse(await this.docker(["image", "inspect", image]));
+        if (row.Config?.Labels?.["com.vhostra.managed"] !== "true" || row.Config?.Labels?.["com.vhostra.purpose"] !== purpose)
+            throw new Error("Reset refused: managed image ownership could not be verified.");
+        return row.Id as string;
     }
     private async preserveRedisDataForMigration(): Promise<string | null> {
         const redisConfig = path.join(this.layout.runtime.redis, "redis.conf");

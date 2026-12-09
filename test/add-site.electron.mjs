@@ -198,9 +198,12 @@ app.whenReady().then(async () => {
     if (process.platform === 'linux') {
       const accessLog = await stat(path.join(store.layout.logs, 'sites', bare.vhostId, 'access.log'))
       const errorLog = await stat(path.join(store.layout.logs, 'sites', bare.vhostId, 'error.log'))
+      const siteLogDirectory = await stat(path.join(store.layout.logs, 'sites', bare.vhostId))
+      assert.equal(siteLogDirectory.gid, process.getgid(), 'Site log directory uses the host primary group')
       for (const [name, details] of [['access', accessLog], ['error', errorLog]]) {
         assert.equal(details.mode & 0o007, 0, `${name} log is not accessible to other local users`)
         assert.ok(details.mode & 0o020, `${name} log is group-writable for the PHP/web worker group`)
+        assert.equal(details.gid, process.getgid(), `${name} log uses the host primary group`)
       }
       const certificateRoot = store.layout.certificates.directory
       const caKey = await stat(path.join(certificateRoot, 'current-ca', 'ca.key'))
