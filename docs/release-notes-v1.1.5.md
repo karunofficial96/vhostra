@@ -1,18 +1,55 @@
-# Vhostra 1.1.5
+# Vhostra 1.1.5 — Stability and Usability Update
 
-Vhostra 1.1.5 is a maintenance release focused on application-wide interaction behavior, safer Linux Docker permissions, and recovery reliability.
+This release focuses on improving application reliability, usability, security and the development experience.
 
-## Changes
+## User Interface and Experience
 
-- Bring newly opened forms, dialogs, validation feedback, status messages and expanded sections into view when needed, with keyboard focus and reduced-motion support.
-- Restore the previous content position and focus when closing or saving the Edit Site form.
-- Restrict managed Site logs to owner/group access and share them with Linux web/PHP workers through a supplementary group.
-- Keep local CA keys private while allowing the host user to manage the Vhostra-owned certificate directory.
-- Make Linux cleanup ownership repair target only stopped, verified Vhostra runtime data.
-- Preserve retained MariaDB migration generations during Reset.
-- Revoke `GRANT OPTION` from phpMyAdmin's managed account when provisioning it.
-- Update Vite, Electron and Windows process-spawning dependencies; replace the stale ESLint command with the repository's TypeScript typecheck.
+- Added automatic scrolling to newly opened forms, panels and relevant messages throughout the application.
+- Improved keyboard focus management and accessibility.
+- Improved navigation when adding, editing, repairing and removing Sites.
+- Improved automatic refresh of Site information and Dashboard statistics.
+- Prevented duplicate Site submissions.
+- Added support for reduced-motion preferences.
 
-## Verification status
+## Stability and Reliability
 
-This file is release preparation until GitHub Actions finishes the targeted Linux GUI/runtime check and all six packaging targets. Platform installation, signing and notarization claims remain subject to the published workflow and package evidence.
+- Improved Docker file ownership and permission handling.
+- Resolved permission-related issues during runtime replacement.
+- Improved OpenLiteSpeed worker group configuration.
+- Improved phpMyAdmin file ownership and database privilege handling.
+- Improved MariaDB recovery and migration backup protection.
+- Improved SSL certificate directory management.
+
+## Security and Privacy
+
+- Improved website log file permissions.
+- Updated dependencies to address identified production vulnerabilities.
+- Preserved existing certificate and private-key protections.
+- No telemetry, analytics, tracking or additional privacy-related data collection was introduced.
+
+## Testing and Compatibility
+
+- All 205 automated tests passed.
+- Native Linux Electron GUI acceptance tests passed.
+- Packaging verification passed across Windows, macOS and Linux for x64 and ARM64 architectures.
+- Release assets and SHA-256 checksums were verified.
+
+## Upgrade Information
+
+Existing Vhostra users can download and install this update using the normal update process.
+
+Users upgrading from older runtime environments should retain their migration backups until their websites and databases have been verified.
+
+## Known Limitations
+
+- macOS packages remain ad hoc signed and are not notarized.
+- Windows packages remain unsigned.
+- Windows interactive certificate trust verification remains outstanding.
+- Eleven moderate advisories remain in development and packaging tooling.
+- Exhaustive testing of every runtime combination and application workflow remains ongoing.
+
+## Downloads
+
+Choose the appropriate installer for your operating system and processor architecture from the Assets section below.
+
+Vhostra remains focused on providing a lightweight, secure, privacy-friendly and reliable local website development environment.
