@@ -9,6 +9,7 @@ const { app, clipboard, screen } = createRequire(import.meta.url)('electron')
 
 const profile = mkdtempSync(path.join(os.tmpdir(), 'vhostra-help-ui-'))
 const project = mkdtempSync(path.join(os.tmpdir(), 'vhostra-help-site-'))
+const screenshots = mkdtempSync(path.join(os.tmpdir(), 'vhostra-help-screenshots-'))
 process.env.VHOSTRA_TEST_SCOPE = `vhostra-help-ui-${process.pid}`
 app.setPath('userData', profile)
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -71,9 +72,9 @@ app.whenReady().then(async () => {
     await evaluate(`document.querySelector('[aria-label="Help search results"] button[aria-label="Copy command"]').click()`)
     await waitFor(`document.querySelector('[aria-label="Help search results"] button[aria-label="Copied command"]')!==null`)
     assert.equal(await clipboard.readText(), 'vhostra help\nvhostra status\nvhostra status mariadb')
-    await writeFile('/private/tmp/vhostra-top-help-search-light.png', (await window.webContents.capturePage()).toPNG())
+    await writeFile(path.join(screenshots, 'top-help-search-light.png'), (await window.webContents.capturePage()).toPNG())
     await evaluate(`document.documentElement.dataset.theme='dark'`)
-    await writeFile('/private/tmp/vhostra-top-help-search-dark.png', (await window.webContents.capturePage()).toPNG())
+    await writeFile(path.join(screenshots, 'top-help-search-dark.png'), (await window.webContents.capturePage()).toPNG())
     await evaluate(`document.documentElement.dataset.theme='light'`)
     assert.equal(await evaluate('window.__helpRequests'), 0)
     await search('no-such-vhostra-help-topic')
@@ -111,18 +112,18 @@ app.whenReady().then(async () => {
     await evaluate(`document.querySelector('button[aria-label="Clear help search"]').click()`)
     await waitFor(`document.querySelectorAll('nav[aria-label="Help topics"] [role="tab"]').length===12`)
     await evaluate(`(()=>{const pane=[...document.querySelectorAll('.overflow-auto')].find(item=>item.getBoundingClientRect().left>200);pane.style.height='';pane.style.flex=''})()`)
-    await writeFile('/private/tmp/vhostra-help-light.png', (await window.webContents.capturePage()).toPNG())
+    await writeFile(path.join(screenshots, 'help-light.png'), (await window.webContents.capturePage()).toPNG())
     await evaluate(`document.documentElement.dataset.theme='dark'`)
     assert.equal(await evaluate(`getComputedStyle(document.body).backgroundColor`), 'rgb(24, 24, 24)')
-    await writeFile('/private/tmp/vhostra-help-dark.png', (await window.webContents.capturePage()).toPNG())
+    await writeFile(path.join(screenshots, 'help-dark.png'), (await window.webContents.capturePage()).toPNG())
     assert.equal(await evaluate(`document.documentElement.scrollWidth<=document.documentElement.clientWidth`), true)
     assert.equal(await evaluate(`(()=>{const nav=document.querySelector('nav[aria-label="Help topics"]');return nav.scrollWidth<=nav.clientWidth && new Set([...nav.querySelectorAll('[role="tab"]')].map(tab=>Math.round(tab.getBoundingClientRect().top))).size>1})()`), true)
-    await writeFile('/private/tmp/vhostra-help-narrow.png', (await window.webContents.capturePage()).toPNG())
+    await writeFile(path.join(screenshots, 'help-narrow.png'), (await window.webContents.capturePage()).toPNG())
     app.getAppMetrics()
     await pause(4000)
     console.log('HELP_RESOURCE_SAMPLE', JSON.stringify(app.getAppMetrics().map(({type,cpu,memory})=>({type,cpu:cpu?.percentCPUUsage ?? null,rssKiB:memory?.workingSetSize ?? null}))))
     console.log('PASS Help selection, search, copy, local requests and light/dark rendering')
     passed = true
   } catch (error) { console.error(error) }
-  finally { clearTimeout(deadline); await runtime?.pauseBackgroundWork(); runtime?.dispose(); window?.destroy(); await (await import('../dist-electron/logs.js')).drainApplicationLogs(); await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(project, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); app.exit(passed ? 0 : 1) }
+  finally { clearTimeout(deadline); await runtime?.pauseBackgroundWork(); runtime?.dispose(); window?.destroy(); await (await import('../dist-electron/logs.js')).drainApplicationLogs(); await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(project, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(screenshots, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); app.exit(passed ? 0 : 1) }
 })
