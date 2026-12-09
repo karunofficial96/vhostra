@@ -51,6 +51,7 @@ vhostra php artisan migrate --pretend
 ## Known limitations
 
 - macOS packages are ad hoc signed and are not notarized; Windows packages are unsigned.
+- Eleven moderate advisories remain in development and packaging tooling.
 - Interactive commands, TTY workflows, persistent shell state, Node.js and npm are outside the Site command runner.
 - Commands with write access can change Site files or databases. Review and back up project data before running migrations, dependency changes or updates.
 
