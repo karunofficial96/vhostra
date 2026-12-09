@@ -83,6 +83,11 @@ const requiredHostPorts = (state: AppState) => [
     state.settings.ports.mariadb,
 ];
 const q = (value: string | number | boolean) => JSON.stringify(value);
+type RuntimeHostIdentity = { uid: number; gid: number; remap: boolean };
+const currentRuntimeHostIdentity = (): RuntimeHostIdentity =>
+    typeof process.getuid === "function" && typeof process.getgid === "function"
+        ? { uid: process.getuid(), gid: process.getgid(), remap: true }
+        : { uid: 0, gid: 0, remap: false };
 
 /** Only ever operates the generated, labeled Vhostra Compose project. */
 export class DockerRuntimeController {
@@ -297,11 +302,13 @@ export class DockerRuntimeController {
             void this.reconcileHtaccessWatchers(running);
             return snapshot;
         } catch (error) {
-            return this.set({
+            if (this.dockerCheck.state !== 'ready') return this.set({
                 state: "unavailable",
-                message: this.dockerCheck.state !== 'ready' ? prerequisiteMessage(this.dockerCheck) : dockerMessage(error),
+                message: prerequisiteMessage(this.dockerCheck),
                 services: [],
             });
+            const failure = runtimeStatusFailure(error);
+            return this.set({ ...failure, services: [] });
         }
     }
     async start(includeDatabase = true) {
@@ -2141,7 +2148,7 @@ try { mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
         if (check.state !== "ready") throw new Error(prerequisiteMessage(check));
         this.appendProgress("✓ Docker runtime available");
     }
-    private async generate(state: AppState) {
+    private async generate(state: AppState, hostIdentity = currentRuntimeHostIdentity()) {
         const hostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
         const names = new Set<string>();
         for (const host of state.virtualHosts) {
@@ -2304,6 +2311,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                 !this.httpsWarning,
                 this.imageName,
                 this.databaseNetwork,
+                hostIdentity,
             ),
             { mode: 0o600 },
         );
@@ -3685,8 +3693,14 @@ async function describePort(port: number, dockerCommand: string) {
     const label = port === 80 ? 'HTTP 80' : port === 443 ? 'HTTPS 443' : port === 9080 ? 'Admin 9080' : `Port ${port}`;
     return `${label}: ${owners[0] ?? 'Already in use (owner unknown)'}`;
 }
-const dockerMessage = (error: unknown) =>
-    `Docker is unavailable: ${error instanceof Error ? error.message : String(error)}`;
+function runtimeStatusFailure(error: unknown): { state: RuntimeState; message: string } {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (/error\(s\) decoding:|expected type ['"]string['"], got unconvertible type|invalid compose file|yaml:.*(?:unmarshal|line \d+)/i.test(detail))
+        return { state: 'error', message: `Docker Compose configuration is invalid. Start Services to regenerate Vhostra's managed configuration. Details: ${detail}` };
+    if (/cannot connect to the docker daemon|error during connect|daemon socket.*(?:unavailable|refused)|is the docker daemon running/i.test(detail))
+        return { state: 'unavailable', message: `Docker daemon is unavailable: ${detail}` };
+    return { state: 'error', message: `Docker runtime status check failed: ${detail}` };
+}
 
 function apacheConfig(
     mounts: Array<{
@@ -3752,11 +3766,9 @@ function singleRuntimeComposeYaml(
     httpsEnabled: boolean,
     imageName: string,
     databaseNetwork: string,
+    hostIdentity: RuntimeHostIdentity,
 ) {
     const php = state.settings.selectedPhpVersion.replace(".", "");
-    const hostIdentity = typeof process.getuid === "function" && typeof process.getgid === "function"
-        ? { uid: process.getuid(), gid: process.getgid(), remap: true }
-        : { uid: 0, gid: 0, remap: false };
     return `name: ${scope}
 services:
   runtime:
@@ -3805,7 +3817,7 @@ services:
       VHOSTRA_HOST_GID: ${q(hostIdentity.gid)}
       VHOSTRA_REMAP_HOST_OWNERSHIP: ${q(hostIdentity.remap)}
     group_add:
-      - ${q(hostIdentity.gid)}
+      - ${q(String(hostIdentity.gid))}
     volumes:
       - ${q(`${path.join(layout.sites, "localhost", "public")}:/var/www/html`)}
       - ${q(`${layout.runtime.openLiteSpeed}:/etc/vhostra/openlitespeed:ro`)}
