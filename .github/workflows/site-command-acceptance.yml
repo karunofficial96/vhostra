@@ -1,0 +1,28 @@
+name: Site command acceptance
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'electron/**'
+      - 'scripts/vhostra.mjs'
+      - 'runtime-image/**'
+      - 'test/persistent-runtime.mjs'
+      - '.github/workflows/site-command-acceptance.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  site-command-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify isolated Docker-backed runtime and external Site commands
+        run: node test/persistent-runtime.mjs

@@ -64,13 +64,16 @@ jobs:
           probe=test/.electron-readiness-probe.mjs
           trap 'rm -f "$probe"' EXIT
           cat > "$probe" <<'EOF'
-          import { app } from 'electron'
+          import { createRequire } from 'node:module'
+          const { app } = createRequire(import.meta.url)('electron')
           app.once('ready', () => { console.log('Electron ready event passed'); app.exit(0) })
           setTimeout(() => { console.error(`Electron readiness timed out (ready=${app.isReady()})`); app.exit(1) }, 30_000)
           EOF
           timeout 40s dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron "$probe"
       - name: Run isolated Electron GUI acceptance harness
         run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
+      - name: Run local Help and Site CLI documentation acceptance harness
+        run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/help.electron.mjs
 
   package:
     if: inputs.gui_only != true
@@ -432,4 +435,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v}" --generate-notes
+        run: |
+          notes="docs/release-notes-$RELEASE_TAG.md"
+          test -s "$notes"
+          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v}" --notes-file "$notes"

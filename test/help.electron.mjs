@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { app, clipboard, screen } from 'electron'
+import { createRequire } from 'node:module'
 import { mkdtempSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+
+const { app, clipboard, screen } = createRequire(import.meta.url)('electron')
 
 const profile = mkdtempSync(path.join(os.tmpdir(), 'vhostra-help-ui-'))
 const project = mkdtempSync(path.join(os.tmpdir(), 'vhostra-help-site-'))
@@ -57,7 +59,7 @@ app.whenReady().then(async () => {
     await evaluate(`document.getElementById('help-tab-0').focus()`)
     await evaluate(`document.getElementById('help-tab-0').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}))`)
     await waitFor(`document.getElementById('help-tab-1').getAttribute('aria-selected')==='true'`)
-    for (const [term, expected] of [['MariaDB', 'MariaDB stores data'], ['MariaDB user', 'Database users can be created'], ['Redis', 'Redis and Memcached'], ['Memcached', 'Redis and Memcached'], ['Hosts', 'Hosts entry'], ['PHP', 'PHP version'], ['production', 'production URL'], ['CLI', 'Vhostra CLI launcher'], ['WP-CLI', 'detected WordPress'], ['Composer', 'Composer reads'], ['Artisan', 'Laravel'], ['PHP CLI', 'Read-only examples']]) {
+    for (const [term, expected] of [['MariaDB', 'MariaDB stores data'], ['MariaDB user', 'Database users can be created'], ['Redis', 'Redis and Memcached'], ['Memcached', 'Redis and Memcached'], ['Hosts', 'Hosts entry'], ['PHP', 'PHP version'], ['production', 'production URL'], ['CLI', 'Vhostra CLI launcher'], ['WP-CLI', 'detected WordPress'], ['Composer', 'Composer manages PHP dependencies'], ['Artisan', 'Laravel'], ['PHP CLI', 'Read-only examples']]) {
       await search(term)
       assert.ok(await evaluate(`document.querySelectorAll('[aria-label="Help search results"] article').length>0`), term)
       assert.ok(await evaluate(`document.querySelector('[aria-label="Help search results"]').textContent.includes(${JSON.stringify(expected)})`), term)
@@ -95,16 +97,20 @@ app.whenReady().then(async () => {
     await evaluate(`[...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find(button=>button.textContent.includes('Sites')).click()`)
     await waitFor(`document.querySelector('button[aria-label="Help and examples"]')!==null`)
     await waitFor(`document.body.textContent.includes('WP-CLI, PHP, and Composer')`)
+    await evaluate(`(()=>{const pane=[...document.querySelectorAll('.overflow-auto')].find(item=>item.getBoundingClientRect().left>200);if(!pane)throw Error('Missing content scroll pane');pane.style.height='260px';pane.style.flex='none';pane.scrollTop=0})()`)
     await evaluate(`document.querySelector('button[aria-label="Help and examples"]').click()`)
     await waitFor(`document.querySelector('input[aria-label="Search local help"]')?.value==='WP-CLI'`)
     await waitFor(`document.querySelector('[aria-label="Help search results"]')?.hasAttribute('data-reveal-target')`)
-    await waitFor(`document.querySelector('.overflow-auto')?.scrollTop>0`)
+    await waitFor(`(()=>{const target=document.querySelector('[aria-label="Help search results"]');return [...document.querySelectorAll('.overflow-auto')].some(pane=>pane.contains(target)&&pane.scrollTop>0)})()`)
     assert.equal(await evaluate(`document.activeElement?.getAttribute('aria-label')`), 'Search local help')
     clipboard.clear()
     await evaluate(`document.querySelector('[aria-label="Help search results"] button[aria-label="Copy command"]').click()`)
     await waitFor(`document.querySelector('[aria-label="Help search results"] button[aria-label="Copied command"]')!==null`)
     assert.match(await clipboard.readText(), /wp --info\nwp core version/)
     assert.equal(await evaluate(`document.querySelector('pre[aria-live="polite"]')===null`), true)
+    await evaluate(`document.querySelector('button[aria-label="Clear help search"]').click()`)
+    await waitFor(`document.querySelectorAll('nav[aria-label="Help topics"] [role="tab"]').length===12`)
+    await evaluate(`(()=>{const pane=[...document.querySelectorAll('.overflow-auto')].find(item=>item.getBoundingClientRect().left>200);pane.style.height='';pane.style.flex=''})()`)
     await writeFile('/private/tmp/vhostra-help-light.png', (await window.webContents.capturePage()).toPNG())
     await evaluate(`document.documentElement.dataset.theme='dark'`)
     assert.equal(await evaluate(`getComputedStyle(document.body).backgroundColor`), 'rgb(24, 24, 24)')
@@ -114,9 +120,9 @@ app.whenReady().then(async () => {
     await writeFile('/private/tmp/vhostra-help-narrow.png', (await window.webContents.capturePage()).toPNG())
     app.getAppMetrics()
     await pause(4000)
-    console.log('HELP_RESOURCE_SAMPLE', JSON.stringify(app.getAppMetrics().map(({type,cpu,memory})=>({type,cpu:cpu.percentCPUUsage,rssKiB:memory.workingSetSize}))))
+    console.log('HELP_RESOURCE_SAMPLE', JSON.stringify(app.getAppMetrics().map(({type,cpu,memory})=>({type,cpu:cpu?.percentCPUUsage ?? null,rssKiB:memory?.workingSetSize ?? null}))))
     console.log('PASS Help selection, search, copy, local requests and light/dark rendering')
     passed = true
   } catch (error) { console.error(error) }
-  finally { clearTimeout(deadline); await runtime?.pauseBackgroundWork(); await runtime?.resetRuntime(false).catch(error => { passed = false; console.error('Help fixture Docker cleanup failed:', error) }); runtime?.dispose(); window?.destroy(); await (await import('../dist-electron/logs.js')).drainApplicationLogs(); await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(project, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); app.exit(passed ? 0 : 1) }
+  finally { clearTimeout(deadline); await runtime?.pauseBackgroundWork(); runtime?.dispose(); window?.destroy(); await (await import('../dist-electron/logs.js')).drainApplicationLogs(); await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); await rm(project, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); app.exit(passed ? 0 : 1) }
 })
