@@ -23,7 +23,7 @@ This release focuses on improving application reliability, usability, security a
 ## Security and Privacy
 
 - Improved website log file permissions.
-- Updated dependencies to address identified production vulnerabilities.
+- Updated dependencies to address identified vulnerabilities; the production dependency audit reported no advisories.
 - Preserved existing certificate and private-key protections.
 - No telemetry, analytics, tracking or additional privacy-related data collection was introduced.
 
