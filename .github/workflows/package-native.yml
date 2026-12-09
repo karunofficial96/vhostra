@@ -96,7 +96,12 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify isolated Docker-backed runtime and external Site commands
+        env:
+          TMPDIR: ${{ runner.temp }}/vhostra-site-command-fixtures
         run: node test/persistent-runtime.mjs
+      - name: Remove isolated Site command fixture files
+        if: always()
+        run: sudo rm -rf -- "${RUNNER_TEMP}/vhostra-site-command-fixtures"
 
   package:
     if: inputs.gui_only != true

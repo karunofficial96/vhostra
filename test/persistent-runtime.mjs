@@ -1,10 +1,10 @@
 // Sequential, isolated acceptance. Never operates the real Vhostra profile.
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm, chmod, copyFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, chmod, copyFile, stat, readdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { VhostraStore } from '../dist-electron/store.js'
 import { DockerRuntimeController } from '../dist-electron/runtime.js'
 const profile = await mkdtemp(path.join(os.tmpdir(), 'vhostra-persistent-'))
@@ -14,6 +14,15 @@ const scope = `vhostra-persistent-${process.pid}`
 const store = new VhostraStore(profile, path.resolve('dist-welcome'))
 let runtime = new DockerRuntimeController(store.layout, () => store.getState(), undefined, scope)
 const docker = args => execFileSync('docker', args, { encoding: 'utf8', timeout: 120000 })
+const siteCliContainers = () => docker(['ps', '-a', '--filter', 'label=com.vhostra.managed=true', '--filter', 'label=com.vhostra.purpose=site-cli', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean).sort()
+const makeRemovable = async directory => {
+  await chmod(directory, 0o700).catch(() => {})
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const child = path.join(directory, entry.name)
+    if (entry.isDirectory()) await makeRemovable(child)
+    else await chmod(child, 0o600).catch(() => {})
+  }
+}
 const unrelated = () => docker(['ps', '-a', '--format', '{{.ID}} {{.Names}} {{.State}}']).split('\n').filter(line => line && !line.includes(scope)).sort()
 const original = unrelated()
 const cli = (...args) => execFileSync(process.execPath, ['scripts/vhostra.mjs', ...args], { env: { ...process.env, VHOSTRA_USER_DATA: profile, VHOSTRA_RUNTIME_PROJECT: scope }, encoding: 'utf8', timeout: 180000 })
@@ -99,10 +108,17 @@ try {
   await assert.rejects(runtime.importDatabase('wp_fixture', invalid), /ERROR|syntax/i); await runtime.refresh()
   const identity = await sql("SELECT user,host,is_role FROM mysql.user WHERE user IN ('wp_fixture_user','fixture_reader'); SHOW GRANTS FOR 'wp_fixture_user'@'localhost'; SHOW GRANTS FOR fixture_reader; SELECT value FROM wp_fixture.identity_probe;")
   const siteId = (await store.getState()).sites.find(site => site.name === 'Imported WordPress').id
+  const initialCliContainers = siteCliContainers()
+  const projectOwner = await stat(project)
+  const ownerResult = await runtime.runSiteCommand(siteId, 'id -u && id -g')
+  assert.equal(ownerResult.exitCode, 0, ownerResult.output)
+  assert.deepEqual(ownerResult.output.trim().split(/\s+/), [String(projectOwner.uid), String(projectOwner.gid)])
+  assert.deepEqual(siteCliContainers(), initialCliContainers, 'Site command containers are removed after success')
   const command = async (text, expected) => {
     const result = await runtime.runSiteCommand(siteId, text)
     assert.equal(result.exitCode, 0, `${text}: ${result.output}`)
     if (expected) assert.match(result.output, expected)
+    assert.deepEqual(siteCliContainers(), initialCliContainers, 'Site command containers are removed after completion')
     return result.output
   }
   await command('wp --info', /WP-CLI version:\s*3\.0\.1/)
@@ -118,6 +134,20 @@ try {
   assert.match(siteCli(profile, 'wp', '--site', 'wordpress.test', 'core', 'version'), /6\.8\.3/)
   assert.match(siteCli(project, 'composer', '--version'), /Composer version 2\.11\.3/)
   assert.match(siteCli(project, 'php', '--version'), /PHP 8\.4/)
+  const argumentSentinel = path.join(project, 'site-cli-argument-sentinel')
+  const forwarded = `words with spaces; touch /workspace/${path.basename(argumentSentinel)}`
+  assert.equal(siteCli(project, 'php', '-r', 'echo $argv[1];', forwarded), forwarded, 'external CLI arguments preserve spaces and shell metacharacters as data')
+  await assert.rejects(stat(argumentSentinel), { code: 'ENOENT' }, 'forwarded arguments do not execute as shell syntax')
+  const nonzero = spawnSync(process.execPath, [path.resolve('scripts/vhostra.mjs'), 'php', '--site', 'wordpress.test', '-r', 'exit(23);'], { env: { ...process.env, VHOSTRA_USER_DATA: profile, VHOSTRA_RUNTIME_PROJECT: scope }, encoding: 'utf8', timeout: 180000 })
+  assert.equal(nonzero.status, 23, `${nonzero.stdout}${nonzero.stderr}`)
+  assert.deepEqual(siteCliContainers(), initialCliContainers, 'failed commands also remove their temporary container')
+  const cancelController = new AbortController()
+  const cancellation = runtime.runSiteCommand(siteId, 'sleep 30', { signal: cancelController.signal })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  cancelController.abort()
+  const canceled = await cancellation
+  assert.equal(canceled.exitCode, 130)
+  assert.deepEqual(siteCliContainers(), initialCliContainers, 'cancellation removes its temporary command container')
   await command('pwd && test -f wp-config.php && test ! -e /var/www/vhostra', /\/workspace/)
   await chmod(laravelProject, 0o755)
   await store.addSite({ name: 'Laravel Fixture', url: 'http://laravel.test:32180/', documentRoot: laravelProject })
@@ -181,8 +211,19 @@ try {
   assert.deepEqual(unrelated(),original)
   succeeded=true
 } finally {
-  await runtime.resetRuntime(false).catch(error=>console.error('Scoped fixture cleanup:',error.message)); runtime.dispose()
-  if (succeeded) { await rm(profile,{recursive:true,force:true}); await rm(project,{recursive:true,force:true}); await rm(laravelProject,{recursive:true,force:true}) }
+  if (await stat(path.join(profile,'Vhostra','runtime','compose.yml')).then(()=>true,()=>false)) {
+    await runtime.resetRuntime(false).catch(error=>console.error('Scoped fixture cleanup:',error.message))
+  }
+  runtime.dispose()
+  if (succeeded) {
+    for (const fixture of [profile, project, laravelProject]) {
+      await makeRemovable(fixture).catch(() => {})
+      await rm(fixture,{recursive:true,force:true}).catch(error => {
+        if (!process.env.CI) throw error
+        console.error(`CI fixture cleanup deferred to the scoped workflow cleanup: ${error.message}`)
+      })
+    }
+  }
   else console.error(`Retained failure fixture: ${profile}; WordPress root: ${project}; Laravel root: ${laravelProject}`)
   assert.deepEqual(unrelated(),original)
 }
