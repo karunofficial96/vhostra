@@ -101,6 +101,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Prepare isolated temporary fixture directory
+        run: mkdir -p "${RUNNER_TEMP}/vhostra-site-command-fixtures"
       - name: Verify isolated Docker-backed runtime and external Site commands
         env:
           TMPDIR: ${{ runner.temp }}/vhostra-site-command-fixtures
