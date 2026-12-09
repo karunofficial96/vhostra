@@ -1,6 +1,6 @@
 // Sequential, isolated acceptance. Never operates the real Vhostra profile.
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, readFile, rm, chmod, copyFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, chmod, copyFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
@@ -17,6 +17,7 @@ const docker = args => execFileSync('docker', args, { encoding: 'utf8', timeout:
 const unrelated = () => docker(['ps', '-a', '--format', '{{.ID}} {{.Names}} {{.State}}']).split('\n').filter(line => line && !line.includes(scope)).sort()
 const original = unrelated()
 const cli = (...args) => execFileSync(process.execPath, ['scripts/vhostra.mjs', ...args], { env: { ...process.env, VHOSTRA_USER_DATA: profile, VHOSTRA_RUNTIME_PROJECT: scope }, encoding: 'utf8', timeout: 180000 })
+const siteCli = (cwd, ...args) => execFileSync(process.execPath, [path.resolve('scripts/vhostra.mjs'), ...args], { cwd, env: { ...process.env, VHOSTRA_USER_DATA: profile, VHOSTRA_RUNTIME_PROJECT: scope }, encoding: 'utf8', timeout: 180000 })
 const sql = statement => runtime.databaseCompose(['exec', '-T', 'mariadb', 'mariadb', '-uroot', '-N', '-e', statement])
 const waitForMariaDbStatus = async wanted => {
   const expected = new RegExp(`MariaDB:.*Status: ${wanted}`)
@@ -112,6 +113,11 @@ try {
   await command('wp option get siteurl', /http:\/\/wordpress\.test:32180/)
   await command('composer --version', /Composer version 2\.11\.3/)
   await command('php --version', /PHP 8\.4/)
+  await mkdir(path.join(project, 'wp-content'), { recursive: true })
+  assert.match(siteCli(path.join(project, 'wp-content'), 'wp', 'core', 'version'), /6\.8\.3/)
+  assert.match(siteCli(profile, 'wp', '--site', 'wordpress.test', 'core', 'version'), /6\.8\.3/)
+  assert.match(siteCli(project, 'composer', '--version'), /Composer version 2\.11\.3/)
+  assert.match(siteCli(project, 'php', '--version'), /PHP 8\.4/)
   await command('pwd && test -f wp-config.php && test ! -e /var/www/vhostra', /\/workspace/)
   await chmod(laravelProject, 0o755)
   await store.addSite({ name: 'Laravel Fixture', url: 'http://laravel.test:32180/', documentRoot: laravelProject })
@@ -128,6 +134,7 @@ try {
   await writeFile(path.join(laravelProject, '.env'), laravelEnv)
   await runtime.createDatabase({ name: 'laravel_fixture', charset: 'utf8mb4', username: 'laravel_fixture_user', password: 'isolated-laravel-password' })
   await writeFile(path.join(laravelProject, 'routes', 'web.php'), `<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('/fixture-route', fn () => response('Laravel runtime OK'));\n`)
+  assert.match(siteCli(path.join(laravelProject, 'routes'), 'php', 'artisan', '--version'), /Laravel Framework/)
   const laravelMigrate = await runtime.runSiteCommand(laravelSiteId, 'php artisan config:clear && php artisan migrate --force')
   assert.equal(laravelMigrate.exitCode, 0, laravelMigrate.output)
   const laravelSite = (await store.getState()).sites.find(site => site.id === laravelSiteId)

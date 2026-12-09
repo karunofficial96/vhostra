@@ -31,7 +31,7 @@ export interface VhostraDesktopApi {
   repairSite(id: string): Promise<HostsMappingResult>
   siteDetails(id: string, includeNative?: boolean): Promise<{ host: VhostraState['virtualHosts'][number]; native: string; nativePath: string; logs: { access: string; error: string } }>
   siteWordPressDetected(id: string): Promise<boolean>
-  runSiteCommand(id: string, command: string): Promise<{ exitCode: number; output: string }>
+  runSiteCommand(id: string, command: string): Promise<{ exitCode: number; output: string; stdout: string; stderr: string }>
   exportSiteConfiguration(siteId: string, server: WebServer): Promise<{ path: string; requiresReview: boolean } | null>
   runtimeStatuses(): Promise<RuntimeStatusRow[]>
   getOnboarding(): Promise<{ preferences: OnboardingPreferences; phpVersions: VhostraSettings['selectedPhpVersion'][] }>
