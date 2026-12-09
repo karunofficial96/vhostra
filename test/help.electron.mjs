@@ -30,7 +30,9 @@ app.whenReady().then(async () => {
     await pause(600)
     ;({ window, runtime } = applicationSession())
     assert.equal(window.isResizable(), false)
-    assert.equal(window.isMaximizable(), false)
+    // Linux X11 window managers can report maximizable=true despite the
+    // explicit BrowserWindow setting; the app unmaximizes defensively there.
+    if (process.platform !== 'linux') assert.equal(window.isMaximizable(), false)
     assert.equal(window.isFullScreenable(), false)
     const area = screen.getDisplayNearestPoint(window.getBounds()).workArea
     const bounds = window.getBounds()
