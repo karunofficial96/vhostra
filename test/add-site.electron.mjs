@@ -226,7 +226,10 @@ app.whenReady().then(async () => {
     for (const server of ['openlitespeed', 'apache', 'nginx']) {
       state = await store.getState()
       if (state.settings.selectedWebServer !== server) {
-        await mainWindow.webContents.executeJavaScript(`window.vhostra.saveSettings(${JSON.stringify({ ...state.settings, selectedWebServer: server })})`)
+        // Resolve the full runtime replacement before starting the next server
+        // or Site workflow. State updates become visible before replacement
+        // finishes, so observing the selector alone races later GUI actions.
+        await mainWindow.webContents.executeJavaScript(`(async()=>{await window.vhostra.saveSettings(${JSON.stringify({ ...state.settings, selectedWebServer: server })})})()`)
         await waitFor(`window.vhostra.getState().then(state=>state.settings.selectedWebServer===${JSON.stringify(server)})`)
       }
       for (const [hostname, marker] of siteCases) await probe(hostname, marker)
@@ -252,6 +255,7 @@ app.whenReady().then(async () => {
     await waitFor("document.querySelector('form')?.textContent.includes('Edit site')")
     progress('Edit Site form rendered')
     await waitFor(`(()=>{const form=document.querySelector('form'),pane=form?.closest('.overflow-auto'),rect=form?.getBoundingClientRect(),view=pane?.getBoundingClientRect();return form&&pane&&document.activeElement===form.querySelector('input')&&rect.top>=view.top&&rect.top<view.bottom})()`)
+    await waitFor(`[...document.querySelectorAll('form button')].find(button=>button.textContent.trim()==='Save site')?.disabled===false`)
     assert.equal(await evaluate(`document.activeElement===document.querySelector('form input')`), true, 'Edit Site focuses its first editable field')
     progress('Edit Site form scrolled into view and focused')
     await evaluate(`(()=>{const input=document.querySelector('form input');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(input,${JSON.stringify(editedName)});input.dispatchEvent(new Event('input',{bubbles:true}));const submit=[...document.querySelectorAll('form button')].find(button=>button.textContent.trim()==='Save site');if(!submit)throw Error('Missing Edit Site save action');submit.click()})()`)
