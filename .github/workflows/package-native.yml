@@ -22,6 +22,11 @@ on:
         required: true
         default: false
         type: boolean
+      site_cli_only:
+        description: Run only the Docker-backed external Site command acceptance
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
         run: npm test
 
   gui-regression:
+    if: inputs.site_cli_only != true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -82,7 +88,7 @@ jobs:
         run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/help.electron.mjs
 
   site-command-acceptance:
-    if: inputs.gui_only == true && inputs.help_only != true
+    if: inputs.site_cli_only == true || (inputs.gui_only == true && inputs.help_only != true)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
