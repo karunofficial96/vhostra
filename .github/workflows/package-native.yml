@@ -75,6 +75,23 @@ jobs:
       - name: Run local Help and Site CLI documentation acceptance harness
         run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/help.electron.mjs
 
+  site-command-acceptance:
+    if: inputs.gui_only == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify isolated Docker-backed runtime and external Site commands
+        run: node test/persistent-runtime.mjs
+
   package:
     if: inputs.gui_only != true
     needs: [unit-tests, gui-regression]
