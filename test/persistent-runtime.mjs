@@ -7,6 +7,7 @@ import http from 'node:http'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { VhostraStore } from '../dist-electron/store.js'
 import { DockerRuntimeController } from '../dist-electron/runtime.js'
+process.env.BUILDKIT_PROGRESS = 'plain'
 const profile = await mkdtemp(path.join(os.tmpdir(), 'vhostra-persistent-'))
 const project = await mkdtemp(path.join(os.tmpdir(), 'vhostra-wp-localhost-'))
 const laravelProject = await mkdtemp(path.join(os.tmpdir(), 'vhostra-laravel-localhost-'))
