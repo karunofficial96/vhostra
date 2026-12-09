@@ -47,6 +47,12 @@ ln -sfn "$LSPHP_BIN" /usr/local/lsws/fcgi-bin/lsphp8
 # configuration at container start. The pristine image config is restored first
 # so a restart cannot accumulate duplicate listener mappings or vhost blocks.
 cp /usr/local/lsws/conf/httpd_config.vhostra-base.conf /usr/local/lsws/conf/httpd_config.conf
+if [ -n "${VHOSTRA_HOST_GID:-}" ]; then
+  # OpenLiteSpeed explicitly chowns its access/error logs to the configured
+  # worker group. Keep that group aligned with the private host-share group.
+  sed -Ei 's/^([[:space:]]*group[[:space:]]+)nobody([[:space:]]*)$/\1vhostra-host\2/' /usr/local/lsws/conf/httpd_config.conf
+  grep -Eq '^[[:space:]]*group[[:space:]]+vhostra-host[[:space:]]*$' /usr/local/lsws/conf/httpd_config.conf || { echo 'Vhostra build error: OpenLiteSpeed host log group was not configured' >&2; exit 65; }
+fi
 sed -Ei 's|(path[[:space:]]+\$SERVER_ROOT/lsphp)[0-9]+(/bin/lsphp)|\1'"$VHOSTRA_LSPHP_VERSION"'\2|' /usr/local/lsws/conf/httpd_config.conf
 grep -Eq "^[[:space:]]*path[[:space:]]+\\\$SERVER_ROOT/lsphp${VHOSTRA_LSPHP_VERSION}/bin/lsphp$" /usr/local/lsws/conf/httpd_config.conf || { echo "Vhostra build error: OpenLiteSpeed did not select LSPHP ${VHOSTRA_LSPHP_VERSION}" >&2; exit 65; }
 cp /usr/local/share/vhostra/supervisor-base.conf /etc/supervisord.d/vhostra.ini
@@ -388,6 +394,12 @@ ln -sfn /run/mysqld/mysqld.sock /tmp/mysql.sock
 # same supervised runtime and survives container replacement on the host.
 if [ -L /var/www/html/phpmyadmin ]; then rm /var/www/html/phpmyadmin; fi
 if [ ! -f /var/www/html/phpmyadmin/index.php ]; then cp -a /usr/share/phpmyadmin /var/www/html/phpmyadmin; fi
+# phpMyAdmin is seeded by the disposable runtime into Vhostra's built-in
+# localhost root. Keep this managed directory host-owned for normal updates
+# and cleanup; external Site document roots are never traversed here.
+if [ -n "${VHOSTRA_HOST_UID:-}" ] && [ -n "${VHOSTRA_HOST_GID:-}" ]; then
+  chown -R "$VHOSTRA_HOST_UID:$VHOSTRA_HOST_GID" /var/www/html/phpmyadmin
+fi
 # Configuration is Vhostra-owned runtime state, not user content. Render the
 # config-auth secret only into PHP source (never an HTTP response or a client
 # script) and refresh it on every disposable-container start.
