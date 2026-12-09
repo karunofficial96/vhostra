@@ -12,12 +12,69 @@ on:
         required: true
         default: false
         type: boolean
+      gui_only:
+        description: Run the isolated Electron GUI regression without rebuilding the platform matrix
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  unit-tests:
+    if: inputs.gui_only != true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run production build and complete automated test suite
+        run: npm test
+
+  gui-regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Build application for focused GUI regression
+        run: npm run build
+      - name: Initialize Electron binary and enable its Chromium sandbox helper
+        run: |
+          node node_modules/electron/install.js
+          test -f node_modules/electron/dist/chrome-sandbox
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          test "$(stat -c '%U:%G %a' node_modules/electron/dist/chrome-sandbox)" = 'root:root 4755'
+      - name: Smoke Electron readiness in the headless desktop session
+        run: |
+          probe=test/.electron-readiness-probe.mjs
+          trap 'rm -f "$probe"' EXIT
+          cat > "$probe" <<'EOF'
+          import { app } from 'electron'
+          app.once('ready', () => { console.log('Electron ready event passed'); app.exit(0) })
+          setTimeout(() => { console.error(`Electron readiness timed out (ready=${app.isReady()})`); app.exit(1) }, 30_000)
+          EOF
+          timeout 40s dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron "$probe"
+      - name: Run isolated Electron GUI acceptance harness
+        run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
+
   package:
+    if: inputs.gui_only != true
+    needs: [unit-tests, gui-regression]
     strategy:
       fail-fast: false
       matrix:
@@ -321,7 +378,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: package
+    needs: [unit-tests, package, gui-regression]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

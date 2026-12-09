@@ -34,6 +34,21 @@ test('persists site definitions and preserves document-root files on removal', a
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
+test('profile reset preserves retained MariaDB migration generations', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'vhostra-reset-migration-backup-'))
+  try {
+    const store = new VhostraStore(path.join(directory, 'profile'))
+    await store.getState()
+    const active = store.layout.persistentData.mariaDb
+    const retained = path.join(path.dirname(active), 'mariadb-alma10-0123456789abcdef')
+    await mkdir(active, { recursive: true }); await writeFile(path.join(active, 'active-data'), 'active')
+    await mkdir(retained, { recursive: true }); await writeFile(path.join(retained, 'migration-backup'), 'preserve')
+    await store.resetConfiguration(false)
+    await assert.rejects(access(path.join(active, 'active-data')))
+    assert.equal(await readFile(path.join(retained, 'migration-backup'), 'utf8'), 'preserve')
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
 test('only accepts credential-free HTTP(S) URLs for external site opening', () => {
   assert.doesNotThrow(() => VhostraStore.validateUrl('https://project.local:8443'))
   assert.doesNotThrow(() => VhostraStore.validateUrl('example.test'))

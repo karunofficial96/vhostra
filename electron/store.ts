@@ -544,7 +544,13 @@ export class VhostraStore {
       if (keepSites && entry.name === path.basename(this.layout.runtime.mariaDb)) continue
       await fs.rm(path.join(runtimeRoot, entry.name), { recursive: true, force: true })
     }
-    if (!keepSites) for (const target of [...mariaDbStoragePaths(this.layout), this.layout.certificates.directory]) await fs.rm(target, { recursive: true, force: true })
+    if (!keepSites) {
+      // Reset removes only the currently active database and certificate
+      // material. Retained migration generations are recovery backups and are
+      // never swept up by a general profile reset.
+      await fs.rm(activeMariaDbDataPath(this.layout), { recursive: true, force: true })
+      await fs.rm(this.layout.certificates.directory, { recursive: true, force: true })
+    }
     await this.writeJson(this.layout.settings, keepSites ? { ...defaults, ports: previousPorts } : defaults)
     await this.saveOnboarding({ completed: false, theme: 'system', server: defaults.selectedWebServer, php: defaults.selectedPhpVersion, cache: 'none' })
     // Generated native configuration is reproducible; delete positively owned files only.

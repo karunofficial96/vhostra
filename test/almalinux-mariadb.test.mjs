@@ -30,6 +30,25 @@ test('MariaDB image uses pinned AlmaLinux 10 and signed official 11.8 RPMs on EL
   assert.match(await readFile('electron/runtime.ts', 'utf8'), /"zz-vhostra-client\.cnf"\]\) identity\.update/)
 })
 
+test('Linux shared logs and certificates retain private modes with host-cleanable ownership', async () => {
+  const runtimeSource = await readFile('electron/runtime.ts', 'utf8')
+  const entrypoint = await readFile('runtime-image/entrypoint.sh', 'utf8')
+  const pmaProvision = runtimeSource.slice(runtimeSource.indexOf('private async provisionPhpMyAdmin'), runtimeSource.indexOf('private async runDatabaseOperation'))
+  assert.match(runtimeSource, /fs\.open\(file, "a", 0o660\)/)
+  assert.doesNotMatch(runtimeSource, /fs\.chmod\(file, 0o666\)/)
+  assert.match(runtimeSource, /group_add:/)
+  assert.match(entrypoint, /chmod 0660 "\$logfile"/)
+  assert.match(entrypoint, /chmod 2770 "\$directory"/)
+  assert.match(entrypoint, /vhostra-localhost-vhost/)
+  assert.ok(entrypoint.includes("sed -Ei 's/^([[:space:]]*group[[:space:]]+)nobody([[:space:]]*)$/\\1vhostra-host\\2/'"))
+  assert.match(entrypoint, /host log group was not configured/)
+  assert.match(entrypoint, /chown -R "\$VHOSTRA_HOST_UID:\$VHOSTRA_HOST_GID" \/var\/www\/html\/phpmyadmin/)
+  assert.match(entrypoint, /chown -R "\$VHOSTRA_HOST_UID:\$VHOSTRA_HOST_GID" \/etc\/vhostra\/certificates/)
+  assert.match(pmaProvision, /REVOKE GRANT OPTION ON \*\.\* FROM 'vhostra_pma'/)
+  assert.doesNotMatch(pmaProvision, /WITH GRANT OPTION/)
+  assert.match(await readFile('package.json', 'utf8'), /"lint": "npm run typecheck"/)
+})
+
 test('MariaDB Compose uses Alma config path, private network, and a validated active data path', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vhostra-alma-db-layout-'))
   const store = new VhostraStore(path.join(root, 'profile'))
