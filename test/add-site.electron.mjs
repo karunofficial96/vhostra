@@ -192,6 +192,7 @@ app.whenReady().then(async () => {
     const beforeStart = JSON.stringify(await store.getState())
     progress('starting isolated disposable Docker runtime')
     try { await withTimeout('isolated Docker runtime startup', runtime.start(), 5 * 60_000) } catch (error) {
+      console.error('Disposable runtime build progress:', runtime.current().progress?.lines?.slice(-80)?.join('\n') || '<no runtime progress captured>')
       const composeFile = path.join(profile, 'Vhostra', 'runtime', 'compose.yml')
       try { console.error('Disposable runtime startup logs:', execFileSync('docker', ['compose', '-p', scope, '-f', composeFile, 'logs', '--tail=80'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 }).replace(/((?:PASSWORD|SECRET|TOKEN)=)[^\s]+/gi, '$1[redacted]')) } catch (logError) { console.error('Could not read disposable runtime startup logs:', logError) }
       throw error
