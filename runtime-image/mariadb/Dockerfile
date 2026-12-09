@@ -14,7 +14,7 @@ RUN microdnf install -y dnf dnf-plugins-core curl ca-certificates gnupg2 rpm \
  && key_fingerprint="$(gpg --show-keys --with-colons /tmp/RPM-GPG-KEY-MariaDB | awk -F: '$1 == "fpr" { print $10; exit }')" \
  && test "$key_fingerprint" = 177F4010FE56CA3336300305F1656F24C74CD1D8 \
  && rpm --import /tmp/RPM-GPG-KEY-MariaDB \
- && printf '[mariadb]\nname=MariaDB Official Repository\nbaseurl=https://rpm.mariadb.org/%s/rhel/10/$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-MariaDB\nsslverify=1\n' "$MARIADB_SERIES" > /etc/yum.repos.d/MariaDB.repo \
+ && printf '[mariadb]\nname=MariaDB Official Repository\nbaseurl=https://archive.mariadb.org/mariadb-%s/yum/rhel/10/$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-MariaDB\nsslverify=1\n' "${MARIADB_PACKAGE_VERSION%%-*}" > /etc/yum.repos.d/MariaDB.repo \
  && install -m 0644 /tmp/RPM-GPG-KEY-MariaDB /etc/pki/rpm-gpg/RPM-GPG-KEY-MariaDB \
  && dnf install -y --setopt=install_weak_deps=False \
       "MariaDB-server-${MARIADB_PACKAGE_VERSION}" \

@@ -3478,9 +3478,9 @@ const executeCapture = (command: string, args: string[], timeoutMs: number, maxB
 function buildFailureSummary(output: string): string {
     const lines = output.split(/\r?\n/).map(line => line.replace(/^(?:#\d+\s+\d+(?:\.\d+)?\s+|\s*=>\s*)/, '').trim()).filter(Boolean);
     const diagnostic = lines.find(line => /(?:E:\s|Err:\s|Unable to locate package|has no installation candidate|unmet dependencies|Vhostra build error:|GPG error:|Could not resolve|Temporary failure resolving)/i.test(line));
-    if (diagnostic) return `Runtime image build failed: ${diagnostic.slice(0, 600)}`;
+    if (diagnostic) return `Docker image build failed: ${diagnostic.slice(0, 600)}`;
     const last = [...lines].reverse().find(line => !/^(?:RUN\s|\[.*\]\s|failed to solve: process|Dockerfile:\d+|[-+>])/i.test(line) && line.length < 500);
-    return `Runtime image build failed: ${(last ?? 'See Runtime Status build output for the failing package step.').slice(0, 600)}`;
+    return `Docker image build failed: ${(last ?? 'See Runtime Status build output for the failing package step.').slice(0, 600)}`;
 }
 const executeWithInput = async (
     command: string,
