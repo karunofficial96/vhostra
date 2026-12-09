@@ -196,6 +196,7 @@ app.whenReady().then(async () => {
       for (const line of runtime.current().progress?.lines ?? []) startupProgress.add(line)
     })
     process.env.BUILDKIT_PROGRESS = 'plain'
+    process.env.COMPOSE_PROGRESS = 'plain'
     try { await withTimeout('isolated Docker runtime startup', runtime.start(), 5 * 60_000) } catch (error) {
       console.error('Disposable runtime build progress:', [...startupProgress].slice(-80).join('\n') || '<no runtime progress captured>')
       const composeFile = path.join(profile, 'Vhostra', 'runtime', 'compose.yml')
