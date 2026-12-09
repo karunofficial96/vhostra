@@ -2,7 +2,7 @@
 // unique Compose scope; it never targets the user's installed Vhostra project.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, writeFile, stat } from 'node:fs/promises'
 import { mkdtempSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -111,9 +111,9 @@ app.whenReady().then(async () => {
     Object.defineProperty(applicationSession().hosts, 'hostsPath', { value: fixtureHosts, configurable: true })
     Object.defineProperty(applicationSession().hosts, 'localFixture', { value: true, configurable: true })
     const evaluate = code => withTimeout('renderer JavaScript or IPC response', mainWindow.webContents.executeJavaScript(code), 15000).catch(error => { progress(`renderer or IPC request failed: ${error.message}`); throw error })
-    const waitFor = async expression => {
-      const until = Date.now() + 20000
-      while (!await evaluate(expression)) { if (Date.now() > until) throw new Error(`Renderer condition timed out after 20000ms: ${expression}`); await sleep(80) }
+    const waitFor = async (expression, timeoutMs = 20000) => {
+      const until = Date.now() + timeoutMs
+      while (!await evaluate(expression)) { if (Date.now() > until) throw new Error(`Renderer condition timed out after ${timeoutMs}ms: ${expression}`); await sleep(80) }
     }
     const nav = name => evaluate(`(()=>{const button=[...document.querySelectorAll('nav button')].find(item=>item.textContent.trim()===${JSON.stringify(name)});if(!button)throw Error('Missing nav '+${JSON.stringify(name)});button.click()})()`)
     const click = label => evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent.trim()===${JSON.stringify(label)});if(!button)throw Error('Missing button '+${JSON.stringify(label)});button.click()})()`)
@@ -195,6 +195,20 @@ app.whenReady().then(async () => {
       throw error
     }
     progress('disposable Docker runtime started')
+    if (process.platform === 'linux') {
+      const accessLog = await stat(path.join(store.layout.logs, 'sites', bare.vhostId, 'access.log'))
+      const errorLog = await stat(path.join(store.layout.logs, 'sites', bare.vhostId, 'error.log'))
+      for (const [name, details] of [['access', accessLog], ['error', errorLog]]) {
+        assert.equal(details.mode & 0o007, 0, `${name} log is not accessible to other local users`)
+        assert.ok(details.mode & 0o020, `${name} log is group-writable for the PHP/web worker group`)
+      }
+      const certificateRoot = store.layout.certificates.directory
+      const caKey = await stat(path.join(certificateRoot, 'current-ca', 'ca.key'))
+      const caDirectory = await stat(await realpath(path.join(certificateRoot, 'current-ca')))
+      assert.equal(caKey.mode & 0o077, 0, 'local CA private key remains private')
+      assert.equal(caDirectory.mode & 0o077, 0, 'versioned local CA directory remains private')
+      progress('native Linux log and CA ownership/mode assertions passed')
+    }
     const probe = async (hostname, expected, scheme = 'http') => {
       const response = await fetchSite(scheme === 'https' ? ports.https : ports.http, hostname, scheme)
       assert.equal(response.status, 200, `${scheme} ${hostname}`)
@@ -228,25 +242,55 @@ app.whenReady().then(async () => {
     progress('Chromium rendered a locally routed website')
 
     const editedName = 'Bare domain edited in UI'
+    const editPaneScrollTop = await evaluate(`document.querySelector('[aria-label="Edit Bare domain UI regression"]')?.closest('.overflow-auto')?.scrollTop`)
+    progress('opening Edit Site from the lower Site list')
     await evaluate(`(()=>{const button=document.querySelector('[aria-label="Edit Bare domain UI regression"]');if(!button)throw Error('Missing Edit action');button.click()})()`)
+    progress('Edit Site trigger clicked')
     await waitFor("document.querySelector('form')?.textContent.includes('Edit site')")
-    await evaluate(`(()=>{const input=document.querySelector('form input');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(input,${JSON.stringify(editedName)});input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('form button[type=submit]').click()})()`)
-    await waitFor(`[...document.querySelectorAll('p')].some(item=>item.textContent.trim()===${JSON.stringify(editedName)})`)
+    progress('Edit Site form rendered')
+    await waitFor(`(()=>{const form=document.querySelector('form'),pane=form?.closest('.overflow-auto'),rect=form?.getBoundingClientRect(),view=pane?.getBoundingClientRect();return form&&pane&&document.activeElement===form.querySelector('input')&&rect.top>=view.top&&rect.top<view.bottom})()`)
+    assert.equal(await evaluate(`document.activeElement===document.querySelector('form input')`), true, 'Edit Site focuses its first editable field')
+    progress('Edit Site form scrolled into view and focused')
+    await evaluate(`(()=>{const input=document.querySelector('form input');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(input,${JSON.stringify(editedName)});input.dispatchEvent(new Event('input',{bubbles:true}));const submit=[...document.querySelectorAll('form button')].find(button=>button.textContent.trim()==='Save site');if(!submit)throw Error('Missing Edit Site save action');submit.click()})()`)
+    progress('Edit Site save clicked')
+    try { await waitFor(`[...document.querySelectorAll('p')].some(item=>item.textContent.trim()===${JSON.stringify(editedName)})`, 60000) }
+    catch (error) { progress(`Edit Site save diagnostic: ${JSON.stringify(await evaluate(`(async()=>({form:document.querySelector('form')?.textContent,body:document.body.innerText.slice(-1200),sites:(await window.vhostra.getState()).sites.map(site=>site.name)}))()`))}`); throw error }
+    await waitFor(`document.activeElement?.getAttribute('aria-label')===${JSON.stringify(`Edit ${editedName}`)}`)
+    assert.ok(Math.abs(await evaluate(`document.querySelector('[aria-label="Edit ${editedName}"]')?.closest('.overflow-auto')?.scrollTop`) - editPaneScrollTop) < 2, 'saving Edit Site restores the prior content scroll position')
     assert.equal((await store.getState()).sites.some(site => site.name === editedName), true, 'Edit Site updates authoritative state and the visible list immediately')
+    progress('Edit Site save restored scroll and focus')
+    const editedSiteButton = `[aria-label=${JSON.stringify(`Edit ${editedName}`)}]`
+    const editedSiteHttps = `document.querySelector(${JSON.stringify(editedSiteButton)})?.closest('.flex.flex-wrap.items-start.justify-between.gap-4')?.querySelector('section[aria-label="Local HTTPS"]')`
+    const cancelPaneScrollTop = await evaluate(`document.querySelector('[aria-label="Edit ${editedName}"]')?.closest('.overflow-auto')?.scrollTop`)
+    progress('reopening Edit Site to verify Cancel')
+    await evaluate(`document.querySelector('[aria-label="Edit ${editedName}"]').click()`)
+    await waitFor("document.querySelector('form')?.textContent.includes('Edit site') && document.activeElement===document.querySelector('form input')")
+    await evaluate(`([...document.querySelectorAll('form button')].find(button=>button.textContent.trim()==='Cancel')).click()`)
+    await waitFor(`document.activeElement?.getAttribute('aria-label')===${JSON.stringify(`Edit ${editedName}`)}`)
+    assert.ok(Math.abs(await evaluate(`document.querySelector('[aria-label="Edit ${editedName}"]')?.closest('.overflow-auto')?.scrollTop`) - cancelPaneScrollTop) < 2, 'cancelling Edit Site restores the prior content scroll position')
     progress('Edit Site refreshed UI state')
 
-    await evaluate(`(()=>{const section=document.querySelector('section[aria-label="Local HTTPS"]');const checkbox=section?.querySelector('input[type=checkbox]');if(!checkbox)throw Error('Missing HTTPS control');if(checkbox.checked)checkbox.click()})()`)
+    await evaluate(`(()=>{const pane=document.querySelector('[aria-label="Edit ${editedName}"]')?.closest('.overflow-auto');if(!pane)throw Error('Missing Site scroll pane');pane.scrollTop=0;const row=document.querySelector('[aria-label="Edit ${editedName}"]')?.closest('.flex.flex-wrap.items-start.justify-between.gap-4');const summary=[...row.querySelectorAll('summary')].find(item=>item.textContent.includes('Configuration and import details'));if(!summary)throw Error('Missing Site details disclosure');summary.focus();summary.click()})()`)
+    try { await waitFor(`(()=>{const summary=[...document.querySelectorAll('summary')].find(item=>item.textContent.includes('Configuration and import details')&&item.closest('.flex.flex-wrap.items-start.justify-between.gap-4')?.querySelector('[aria-label="Edit ${editedName}"]'));const pane=summary?.closest('.overflow-auto'),rect=summary?.closest('details')?.getBoundingClientRect(),view=pane?.getBoundingClientRect();return summary?.closest('details')?.open&&document.activeElement===summary&&rect&&view&&rect.top>=view.top&&rect.top<view.bottom})()`) }
+    catch (error) { progress(`Site disclosure diagnostic: ${JSON.stringify(await evaluate(`(()=>{const summary=[...document.querySelectorAll('summary')].find(item=>item.textContent.includes('Configuration and import details')&&item.closest('.flex.flex-wrap.items-start.justify-between.gap-4')?.querySelector('[aria-label="Edit ${editedName}"]'));const pane=summary?.closest('.overflow-auto'),rect=summary?.closest('details')?.getBoundingClientRect(),view=pane?.getBoundingClientRect();return {open:summary?.closest('details')?.open,focused:document.activeElement===summary,top:rect?.top,bottom:rect?.bottom,viewTop:view?.top,viewBottom:view?.bottom,scrollTop:pane?.scrollTop}})()`))}`); throw error }
+    progress('offscreen Site details disclosure scrolled into view and kept keyboard focus')
+
+    await evaluate(`(()=>{const section=${editedSiteHttps};const checkbox=section?.querySelector('input[type=checkbox]');if(!checkbox)throw Error('Missing HTTPS control for edited Site');if(checkbox.checked)checkbox.click()})()`)
     await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===false)`)
-    assert.equal(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').checked`), false, 'disabling HTTPS updates the rendered control')
-    await evaluate(`(()=>document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').click())()`)
-    await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===true)`)
-    assert.equal(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"] input[type=checkbox]').checked`), true, 'enabling HTTPS updates the rendered control')
-    await evaluate(`(()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent.trim()==='Renew certificate');if(!button)throw Error('Missing Renew certificate action');button.click()})()`)
-    await waitFor("[...document.querySelectorAll('[role=status]')].some(item=>item.textContent.includes('Local certificate renewed and validated.'))")
-    assert.match(await evaluate(`document.querySelector('section[aria-label="Local HTTPS"]').textContent`), /Device trust:/, 'certificate trust status is rendered after renewal')
+    assert.equal(await evaluate(`${editedSiteHttps}?.querySelector('input[type=checkbox]').checked`), false, 'disabling HTTPS updates the edited Site control')
+    progress('HTTPS disable state and control refreshed')
+    progress('enabling HTTPS and waiting for verified runtime reload')
+    await evaluate(`(()=>${editedSiteHttps}?.querySelector('input[type=checkbox]').click())()`)
+    try { await waitFor(`window.vhostra.getState().then(state=>state.virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)})?.https.enabled===true)`, 90000) }
+    catch (error) { progress(`HTTPS enable diagnostic: ${JSON.stringify(await evaluate(`(async()=>({host:(await window.vhostra.getState()).virtualHosts.find(host=>host.id===${JSON.stringify(bare.vhostId)}),section:${editedSiteHttps}?.parentElement?.textContent,alerts:[...document.querySelectorAll('[role="alert"],[role="status"]')].map(node=>node.textContent),body:document.body.innerText.slice(-2000)}))()`))}`); throw error }
+    await waitFor(`(()=>{const control=${editedSiteHttps}?.querySelector('input[type=checkbox]');return control?.checked===true&&!control.disabled})()`, 15000)
+    assert.equal(await evaluate(`${editedSiteHttps}?.querySelector('input[type=checkbox]').checked`), true, 'enabling HTTPS updates the edited Site control')
+    await evaluate(`(()=>{const button=[...${editedSiteHttps}?.querySelectorAll('button')??[]].find(item=>item.textContent.trim()==='Renew certificate');if(!button)throw Error('Missing Renew certificate action');button.click()})()`)
+    await waitFor(`${editedSiteHttps}?.parentElement?.querySelector('[role=status]')?.textContent.includes('Local certificate renewed and validated.')`)
+    assert.match(await evaluate(`${editedSiteHttps}.textContent`), /Device trust:/, 'certificate trust status is rendered after renewal')
     progress('HTTPS toggles and renewal refreshed UI state')
 
-    await evaluate('window.confirm = () => true')
+    await evaluate('(()=>{window.confirm = () => true})()')
     await evaluate(`(()=>{const button=document.querySelector('[aria-label="Remove Explicit HTTP"]');if(!button)throw Error('Missing Remove action');button.click()})()`)
     await waitFor(`!document.querySelector('[aria-label="Edit Explicit HTTP"]')`)
     assert.equal((await store.getState()).sites.some(site => site.name === 'Explicit HTTP'), false, 'Remove Site updates authoritative state and the visible list immediately')
@@ -265,7 +309,7 @@ app.whenReady().then(async () => {
     const expectedCount = (await store.getState()).sites.length
     await waitFor(`document.body.textContent.includes(${JSON.stringify(`${expectedCount} saved locally`)})`)
     assert.equal(await evaluate(`document.body.textContent.includes(${JSON.stringify(editedName)})`), true, 'Dashboard immediately reflects the edited site')
-    assert.equal(app.getAllWindows().includes(mainWindow), true, 'site actions do not reload the Electron application window')
+    assert.equal(BrowserWindow.getAllWindows().includes(mainWindow), true, 'site actions do not reload the Electron application window')
     assert.equal(rendererLoadCount.value, 0, 'site management does not reload the application renderer')
     assert.equal((await store.getState()).sites.length, JSON.parse(beforeStart).sites.length - 1, 'only the explicitly deleted synthetic site was removed')
     console.log('PASS real Electron Add/Edit/Remove/Repair UI refresh, Dashboard count, HTTPS enable/disable/renewal status, isolated Docker runtime, three web servers, HTTP/HTTPS, static/PHP fixtures, duplicate/invalid rejection, and retryable failure.')

@@ -4,6 +4,40 @@ set -eu
 LSPHP_BIN="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION:?}/bin/lsphp"
 test -x "$LSPHP_BIN" || { echo "Vhostra build error: requested LSPHP runtime is unavailable" >&2; exit 64; }
 
+# On POSIX hosts, Docker-created files otherwise become root-owned to the
+# desktop user. Use the host user's numeric primary group for managed logs.
+# Windows Docker Desktop uses group 0 inside its Linux VM; ownership remapping
+# is disabled there because NTFS ownership is managed by Windows ACLs.
+if [ -n "${VHOSTRA_HOST_UID:-}" ] || [ -n "${VHOSTRA_HOST_GID:-}" ]; then
+  case "${VHOSTRA_HOST_UID:-}:${VHOSTRA_HOST_GID:-}" in *[!0-9:]*|:*) echo 'Invalid Vhostra host ownership identity.' >&2; exit 68 ;; esac
+  [ -n "${VHOSTRA_HOST_UID:-}" ] && [ -n "${VHOSTRA_HOST_GID:-}" ] || { echo 'Incomplete Vhostra host ownership identity.' >&2; exit 68; }
+  if getent group vhostra-host >/dev/null 2>&1; then
+    groupmod -o -g "$VHOSTRA_HOST_GID" vhostra-host
+  else
+    groupadd -o -g "$VHOSTRA_HOST_GID" vhostra-host
+  fi
+  for account in nobody apache nginx; do
+    if id "$account" >/dev/null 2>&1; then usermod -a -G vhostra-host "$account"; fi
+  done
+  if [ -d /var/log/vhostra/sites ]; then
+    chgrp "$VHOSTRA_HOST_GID" /var/log/vhostra /var/log/vhostra/sites
+    chmod 0770 /var/log/vhostra /var/log/vhostra/sites
+    for directory in /var/log/vhostra/sites/*; do
+      [ -d "$directory" ] && [ ! -L "$directory" ] || continue
+      name=${directory##*/}
+      case "$name" in ????????-????-????-????-????????????) ;; *) continue ;; esac
+      chgrp "$VHOSTRA_HOST_GID" "$directory"
+      chmod 2770 "$directory"
+      for logfile in "$directory/access.log" "$directory/error.log"; do
+        if [ -f "$logfile" ] && [ ! -L "$logfile" ]; then
+          chgrp "$VHOSTRA_HOST_GID" "$logfile"
+          chmod 0660 "$logfile"
+        fi
+      done
+    done
+  fi
+fi
+
 # The stock OLS config hardcodes the repository's default LSPHP release in its
 # extProcessor path. Retarget that path and the compatibility link before OLS
 # starts so requests always run the user-selected PHP package.
@@ -139,6 +173,9 @@ clear_env = no
 security.limit_extensions = .php
 php_admin_flag[log_errors] = on
 FPM_POOL
+if [ -n "${VHOSTRA_HOST_GID:-}" ]; then
+  sed -i 's/^group = nobody$/group = vhostra-host/' "/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php-fpm.d/vhostra.conf"
+fi
 
 # The built-in vhost is the same one used by the mounted Vhostra localhost
 # page. Keep WordPress-style `.htaccess` permalinks available by default.
@@ -316,6 +353,12 @@ EOF
     fi
     umask 022
   fi
+fi
+
+# CA and leaf material remains private (original 0600/0700 modes), while the
+# host owner can inspect or remove its own managed certificate directory.
+if [ "${VHOSTRA_REMAP_HOST_OWNERSHIP:-false}" = true ] && [ -n "${VHOSTRA_HOST_UID:-}" ] && [ -n "${VHOSTRA_HOST_GID:-}" ] && [ -d /etc/vhostra/certificates ]; then
+  chown -R "$VHOSTRA_HOST_UID:$VHOSTRA_HOST_GID" /etc/vhostra/certificates
 fi
 
 if [ "${VHOSTRA_HTTPS:-false}" = true ] && [ "${VHOSTRA_WEB_SERVER:-openlitespeed}" = openlitespeed ]; then

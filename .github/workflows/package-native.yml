@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 jobs:
-  gui-regression:
+  unit-tests:
+    if: inputs.gui_only != true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -35,10 +36,21 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Run production build and complete automated test suite
-        if: inputs.gui_only != true
         run: npm test
+
+  gui-regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
       - name: Build application for focused GUI regression
-        if: inputs.gui_only == true
         run: npm run build
       - name: Initialize Electron binary and enable its Chromium sandbox helper
         run: |
@@ -62,6 +74,7 @@ jobs:
 
   package:
     if: inputs.gui_only != true
+    needs: [unit-tests, gui-regression]
     strategy:
       fail-fast: false
       matrix:
@@ -365,7 +378,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: [package, gui-regression]
+    needs: [unit-tests, package, gui-regression]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

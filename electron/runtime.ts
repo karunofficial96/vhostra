@@ -379,15 +379,40 @@ export class DockerRuntimeController {
         return this.runExclusive("stopping", "Removing Vhostra runtime for reset…", async () => {
             this.clearHtaccessWatchers(); await this.welcomeWrites; await this.requireDocker();
             const ids = (await this.docker(["ps", "--all", "--filter", `label=com.docker.compose.project=${this.scope}`, "--quiet"])).trim().split(/\s+/).filter(Boolean);
+            let runtimeImage: string | undefined;
             if (ids.length) {
+                if (ids.length !== 1) throw new Error("Reset refused: multiple runtime containers could own the same managed configuration.");
                 const containers = JSON.parse(await this.docker(["inspect", ...ids]));
                 for (const container of containers) {
                     const labels = container.Config?.Labels ?? {};
                     if (labels["com.vhostra.managed"] !== "true" || labels["com.docker.compose.service"] !== "runtime" || !labels["com.docker.compose.project.working_dir"] || path.resolve(labels["com.docker.compose.project.working_dir"]) !== path.resolve(this.runtimeRoot)) throw new Error("Reset refused: project contains resources without exact Vhostra ownership.");
+                    runtimeImage = container.Image;
+                }
+                if (!keepSites && typeof process.getuid === "function" && runtimeImage) {
+                    const certificateMount = containers[0].Mounts?.find((mount: { Destination?: string }) => mount.Destination === "/etc/vhostra/certificates");
+                    if (certificateMount && path.resolve(certificateMount.Source) === path.resolve(this.layout.certificates.directory))
+                        await this.reassignManagedDirectory(runtimeImage, this.layout.certificates.directory);
                 }
                 await this.docker(["rm", "--force", ...ids]);
             }
-            if (!keepSites) await this.removeDatabase();
+            if (!keepSites) {
+                if (typeof process.getuid === "function") {
+                    const databaseIds = await this.databaseContainerIds(true);
+                    if (databaseIds.length) {
+                        if (databaseIds.length !== 1) throw new Error("Reset refused: multiple MariaDB containers could own the same data directory.");
+                        const [database] = JSON.parse(await this.docker(["inspect", databaseIds[0]]));
+                        const labels = database.Config?.Labels ?? {};
+                        if (labels["com.vhostra.managed"] !== "true" || labels["com.docker.compose.service"] !== "mariadb" || labels["com.docker.compose.project"] !== this.databaseScope)
+                            throw new Error("Reset refused: MariaDB data ownership could not be verified.");
+                        const dataMount = database.Mounts?.find((mount: { Destination?: string }) => mount.Destination === "/var/lib/mysql");
+                        if (!dataMount || path.resolve(dataMount.Source) !== path.resolve(this.databaseDataPath))
+                            throw new Error("Reset refused: MariaDB data mount does not match the selected managed data directory.");
+                        await this.databaseCompose(["stop", "mariadb"]);
+                        await this.reassignManagedDirectory(database.Image, this.databaseDataPath);
+                    }
+                }
+                await this.removeDatabase();
+            }
             const networks = (await this.docker(["network", "ls", "--filter", `label=com.docker.compose.project=${this.scope}`, "--quiet"])).trim().split(/\s+/).filter(Boolean);
             if (networks.length) {
                 const inspected = JSON.parse(await this.docker(["network", "inspect", ...networks]));
@@ -793,6 +818,8 @@ export class DockerRuntimeController {
                     candidate?.dispose();
                     if (recoveredOrPromoted && candidateRemoved) {
                         try {
+                            if (typeof process.getuid === "function" && candidate && !databaseMigration)
+                                await candidate.reassignManagedDirectory(candidate.imageName, path.join(backup, "candidate-database-data"));
                             if ((runtimeMigration || databaseMigration) && migrationCompleted) {
                                 if (!databaseMigration) await fs.rm(path.join(backup, "candidate-database-data"), { recursive: true, force: true });
                                 await fs.writeFile(path.join(backup, "recovery.json"), JSON.stringify({ owner: "vhostra", state: "verified-awaiting-user-removal", image: previousImage,
@@ -2168,12 +2195,16 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         for (const { host } of mounts) {
             const directory = path.join(this.layout.logs, "sites", host.id);
             await fs.mkdir(directory, { recursive: true });
-            // Shared with unprivileged PHP workers; only these managed log files.
-            await fs.chmod(directory, 0o755);
+            // Logs are host-owned, but shared with the container's PHP/web workers.
+            // Group access is configured in the Linux runtime; never expose them to
+            // every local user with world-writable permissions.
+            await fs.chmod(directory, 0o770);
             for (const name of ["access.log", "error.log"]) {
                 const file = path.join(directory, name);
-                const handle = await fs.open(file, "a", 0o666); await handle.close();
-                await fs.chmod(file, 0o666);
+                const handle = await fs.open(file, "a", 0o660); await handle.close();
+                // Do not chmod a pre-existing file here: it may be owned by the
+                // runtime container and the unprivileged host process cannot safely
+                // change its mode. The container normalizes only managed Site logs.
             }
         }
         await Promise.all([
@@ -2304,7 +2335,7 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         const identity = createHash("sha256").update(password).digest("hex");
         if (await fs.readFile(marker, "utf8").catch(() => "") === identity) return;
         const secret = sqlLiteral(password);
-        const statement = `CREATE USER IF NOT EXISTS 'vhostra_pma'@'localhost' IDENTIFIED BY ${secret}; CREATE USER IF NOT EXISTS 'vhostra_pma'@'%' IDENTIFIED BY ${secret}; ALTER USER 'vhostra_pma'@'localhost' IDENTIFIED BY ${secret}; ALTER USER 'vhostra_pma'@'%' IDENTIFIED BY ${secret}; GRANT ALL PRIVILEGES ON *.* TO 'vhostra_pma'@'localhost' WITH GRANT OPTION; GRANT ALL PRIVILEGES ON *.* TO 'vhostra_pma'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;`;
+        const statement = `CREATE USER IF NOT EXISTS 'vhostra_pma'@'localhost' IDENTIFIED BY ${secret}; CREATE USER IF NOT EXISTS 'vhostra_pma'@'%' IDENTIFIED BY ${secret}; ALTER USER 'vhostra_pma'@'localhost' IDENTIFIED BY ${secret}; ALTER USER 'vhostra_pma'@'%' IDENTIFIED BY ${secret}; REVOKE GRANT OPTION ON *.* FROM 'vhostra_pma'@'localhost'; REVOKE GRANT OPTION ON *.* FROM 'vhostra_pma'@'%'; GRANT ALL PRIVILEGES ON *.* TO 'vhostra_pma'@'localhost'; GRANT ALL PRIVILEGES ON *.* TO 'vhostra_pma'@'%'; FLUSH PRIVILEGES;`;
         let lastError: unknown;
         for (let attempt = 0; attempt < 20; attempt += 1) {
             try {
@@ -3250,6 +3281,21 @@ networks:
             if (row.Name === this.databaseNetwork && row.Labels?.["com.vhostra.managed"] === "true" && row.Labels?.["com.vhostra.purpose"] === "database-network" && !Object.keys(row.Containers ?? {}).length) await this.docker(["network", "rm", id]);
         }
     }
+    /** Reassign only an exact managed directory after its writer has stopped.
+     * This makes native Linux cleanup possible without sudo or broad chmods. */
+    private async reassignManagedDirectory(image: string, target: string) {
+        if (typeof process.getuid !== "function" || typeof process.getgid !== "function") return;
+        const root = await fs.realpath(this.layout.root);
+        const resolved = path.resolve(target);
+        if (!resolved.startsWith(`${root}${path.sep}`)) throw new Error("Ownership repair refused a path outside Vhostra storage.");
+        const details = await fs.lstat(resolved).catch(() => null);
+        if (!details) return;
+        if (details.isSymbolicLink() || !details.isDirectory()) throw new Error("Ownership repair refused an unexpected managed path.");
+        const canonical = await fs.realpath(resolved);
+        if (!canonical.startsWith(`${root}${path.sep}`)) throw new Error("Ownership repair refused a redirected managed path.");
+        const mountSource = canonical.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        await this.docker(["run", "--rm", "--network", "none", "--mount", `type=bind,source="${mountSource}",target=/vhostra-owned`, "--entrypoint", "/bin/chown", image, "-R", `${process.getuid()}:${process.getgid()}`, "/vhostra-owned"]);
+    }
     private async preserveRedisDataForMigration(): Promise<string | null> {
         const redisConfig = path.join(this.layout.runtime.redis, "redis.conf");
         const config = await fs.readFile(redisConfig, "utf8");
@@ -3669,6 +3715,9 @@ function singleRuntimeComposeYaml(
     databaseNetwork: string,
 ) {
     const php = state.settings.selectedPhpVersion.replace(".", "");
+    const hostIdentity = typeof process.getuid === "function" && typeof process.getgid === "function"
+        ? { uid: process.getuid(), gid: process.getgid(), remap: true }
+        : { uid: 0, gid: 0, remap: false };
     return `name: ${scope}
 services:
   runtime:
@@ -3713,6 +3762,11 @@ services:
       VHOSTRA_OPCACHE: ${q(state.settings.php.opcacheEnabled)}
       VHOSTRA_PMA_BLOWFISH_SECRET: \${VHOSTRA_PMA_BLOWFISH_SECRET}
       VHOSTRA_PMA_PASSWORD: \${VHOSTRA_PMA_PASSWORD}
+      VHOSTRA_HOST_UID: ${q(hostIdentity.uid)}
+      VHOSTRA_HOST_GID: ${q(hostIdentity.gid)}
+      VHOSTRA_REMAP_HOST_OWNERSHIP: ${q(hostIdentity.remap)}
+    group_add:
+      - ${q(hostIdentity.gid)}
     volumes:
       - ${q(`${path.join(layout.sites, "localhost", "public")}:/var/www/html`)}
       - ${q(`${layout.runtime.openLiteSpeed}:/etc/vhostra/openlitespeed:ro`)}
