@@ -32,6 +32,9 @@ Usage:
   vhostra web <status|start|stop|restart>
   vhostra mariadb <status|start|stop|restart>
   vhostra php <status|versions|select VERSION>
+  vhostra php [--site HOST|NAME|ID] <PHP arguments...>
+  vhostra composer [--site HOST|NAME|ID] <Composer arguments...>
+  vhostra wp [--site HOST|NAME|ID] <WP-CLI arguments...>
   vhostra vhost list
   vhostra hosts <status|repair> [hostname]
   vhostra import <preview|apply> PATH [apache|nginx|openlitespeed|litespeed-enterprise] [--accept-warnings]
@@ -42,13 +45,48 @@ Usage:
   vhostra redis <status|enable|disable|start|stop|restart>
   vhostra memcached <status|enable|disable|start|stop|restart>
 
+Site commands: run from a registered Site directory or pass --site HOST|NAME|ID. They use the selected PHP version, one temporary non-root container and only that Site's files. They are non-interactive; Ctrl+C cancels and cleans up. Commands can change Site files or databases.
 Set VHOSTRA_USER_DATA only when using a non-default Electron user-data directory.
 Reset is interactive only: explains database preservation or removal, asks Keep/Remove/Cancel, then requires explicit final confirmation. Back up in the graphical app first. No non-interactive destructive reset flags exist.
 All runtime commands target only Vhostra's generated Compose project.`
 
 const args = process.argv.slice(2)
 const [command = 'status', subcommand] = args
-if (args.includes('--help') || args.includes('-h') || command === 'help') {
+const phpInternalCommands = new Set(['status', 'versions', 'select', 'extensions', 'extension'])
+const toolHelp = (['php', 'composer', 'wp'].includes(command) && (subcommand === '--help' || subcommand === '-h'))
+const externalTool = (() => {
+  if (command === 'composer' || command === 'wp') return { tool: command, values: args.slice(1) }
+  if (command === 'php' && subcommand && !phpInternalCommands.has(subcommand) && !toolHelp) return { tool: 'php', values: args.slice(1) }
+  return null
+})()
+const externalCommand = externalTool ? (() => {
+  const values = [...externalTool.values]
+  let site
+  if (values[0] === '--site') {
+    if (!values[1]) return { error: 'Pass a Site hostname, name or ID after --site.' }
+    site = values[1]; values.splice(0, 2)
+  } else if (values[0]?.startsWith('--site=')) {
+    site = values[0].slice('--site='.length); values.shift()
+    if (!site) return { error: 'Pass a Site hostname, name or ID after --site.' }
+  }
+  if (values.some(value => /[\0\r\n]/.test(value)) || values.join(' ').length > 4096) return { error: 'Site CLI arguments must be single-line and no more than 4,096 characters.' }
+  return { tool: externalTool.tool, values, site }
+})() : null
+if (externalCommand && !externalCommand.error && externalCommand.values.length === 0) {
+  process.stderr.write(`Provide ${externalCommand.tool} arguments. Run vhostra ${externalCommand.tool} --help for examples.\n`)
+  process.exit(64)
+}
+if (toolHelp) {
+  const help = command === 'php'
+    ? 'Run the PHP CLI with Vhostra’s selected PHP version. Example: vhostra php --site example.test artisan --version\nUse --site HOST|NAME|ID to select a registered Site. PHP status, versions, select and extension-management commands remain available.'
+    : command === 'composer'
+      ? 'Run Composer in the selected Site with Vhostra’s selected PHP version. Examples: vhostra composer --version; vhostra composer install --no-interaction. Use --site HOST|NAME|ID to select a registered Site.'
+      : 'Run WP-CLI in a detected WordPress Site with Vhostra’s selected PHP version. Examples: vhostra wp --info; vhostra wp core version. Use --site HOST|NAME|ID to select a registered Site.'
+  process.stdout.write(`${help}\n\n${usage}\nCommands run non-interactively in a temporary non-root container. Ctrl+C cancels. Commands may modify this Site or its database.\n`)
+  process.exit(0)
+}
+if (externalCommand?.error) { process.stderr.write(`${externalCommand.error}\n`); process.exit(64) }
+if ((args.includes('--help') || args.includes('-h') || command === 'help') && !externalTool) {
   const target = command === 'help' ? subcommand : command
   const examples = {
     runtime: 'Check or start the full local environment. Example: vhostra runtime status',
@@ -66,6 +104,7 @@ if (args.includes('--help') || args.includes('-h') || command === 'help') {
 }
 const exact = (words, min, max = min) => args.length >= min && args.length <= max && words.includes(subcommand)
 const valid = (() => {
+  if (externalCommand) return externalCommand.values.length === 0 || externalCommand.values.every(value => typeof value === 'string')
   switch (command) {
     case 'status': return args.length <= 2 && (!subcommand || ['apache','nginx','openlitespeed','web','php','mariadb','phpmyadmin','redis','memcached'].includes(subcommand))
     case 'start': case 'stop': case 'restart': return args.length <= 2 && (!subcommand || ['web','apache','nginx','openlitespeed','mariadb','redis','memcached'].includes(subcommand))
@@ -95,6 +134,7 @@ try {
   const { VhostraStore, supportedPhpVersions } = await import('../dist-electron/store.js')
   const { DockerRuntimeController } = await import('../dist-electron/runtime.js')
   const { redactProgress } = await import('../dist-electron/progress.js')
+  const { buildSiteToolCommand, isWordPressRoot, resolveCommandSite } = await import('../dist-electron/site-command.js')
   // The CLI shares Electron's local-first store. Supplying the bundled welcome
   // template prevents a CLI command from replacing localhost with the minimal
   // fallback template used only when no distribution assets exist.
@@ -142,7 +182,27 @@ try {
     if (!['web', 'mariadb', 'redis', 'memcached'].includes(target)) throw new Error('Choose web, selected Apache/Nginx/OpenLiteSpeed, MariaDB, Redis or Memcached. PHP and phpMyAdmin share the selected web service lifecycle.')
     return target
   }
-  if (subject === 'reset') {
+  if (externalCommand) {
+    const state = await store.getState()
+    const site = await resolveCommandSite(state.sites, process.cwd(), externalCommand.site)
+    const root = await fs.realpath(site.documentRoot)
+    if (externalCommand.tool === 'wp' && !await isWordPressRoot(root)) throw new Error(`WP-CLI requires a detected WordPress Site. “${site.name}” does not contain WordPress core files.`)
+    const cwd = await fs.realpath(process.cwd())
+    const relative = path.relative(root, cwd)
+    const cwdWithinSite = relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+    const artisanAtRoot = externalCommand.tool === 'php' && externalCommand.values[0] === 'artisan' && await fs.access(path.join(root, 'artisan')).then(() => true, () => false)
+    const useProjectRoot = artisanAtRoot || Boolean(externalCommand.site && !cwdWithinSite)
+    const command = buildSiteToolCommand(externalCommand.tool, externalCommand.values, root, cwd, useProjectRoot)
+    const cancellation = new AbortController()
+    const cancel = () => cancellation.abort()
+    process.on('SIGINT', cancel)
+    let result
+    try { result = await runtime.runSiteCommand(site.id, command, { signal: cancellation.signal }) }
+    finally { process.removeListener('SIGINT', cancel) }
+    if (result.stdout) process.stdout.write(result.stdout)
+    if (result.stderr) process.stderr.write(result.stderr)
+    process.exitCode = result.exitCode
+  } else if (subject === 'reset') {
     if (process.argv.length !== 3) throw new Error('Reset accepts no destructive flags. Use the interactive workflow.')
     print('Back up databases, Site definitions and important configuration using the Vhostra graphical application first. Keep preserves MariaDB databases/users/roles/grants and credentials. Remove resets Vhostra database state after final confirmation. External site root files remain untouched.')
     const choice = (await confirm('Keep Site/vhost configurations, Remove configurations, or Cancel? [keep/remove/cancel]: ')).toLowerCase()

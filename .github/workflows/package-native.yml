@@ -17,6 +17,16 @@ on:
         required: true
         default: false
         type: boolean
+      help_only:
+        description: Run only the local Help and Site command documentation GUI acceptance
+        required: true
+        default: false
+        type: boolean
+      site_cli_only:
+        description: Run only the Docker-backed external Site command acceptance
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,6 +49,7 @@ jobs:
         run: npm test
 
   gui-regression:
+    if: inputs.site_cli_only != true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -64,13 +75,41 @@ jobs:
           probe=test/.electron-readiness-probe.mjs
           trap 'rm -f "$probe"' EXIT
           cat > "$probe" <<'EOF'
-          import { app } from 'electron'
+          import { createRequire } from 'node:module'
+          const { app } = createRequire(import.meta.url)('electron')
           app.once('ready', () => { console.log('Electron ready event passed'); app.exit(0) })
           setTimeout(() => { console.error(`Electron readiness timed out (ready=${app.isReady()})`); app.exit(1) }, 30_000)
           EOF
           timeout 40s dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron "$probe"
       - name: Run isolated Electron GUI acceptance harness
+        if: inputs.help_only != true
         run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/add-site.electron.mjs
+      - name: Run local Help and Site CLI documentation acceptance harness
+        run: dbus-run-session -- xvfb-run -a ./node_modules/.bin/electron test/help.electron.mjs
+
+  site-command-acceptance:
+    if: inputs.site_cli_only == true || (inputs.gui_only == true && inputs.help_only != true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Prepare isolated temporary fixture directory
+        run: mkdir -p "${RUNNER_TEMP}/vhostra-site-command-fixtures"
+      - name: Verify isolated Docker-backed runtime and external Site commands
+        env:
+          TMPDIR: ${{ runner.temp }}/vhostra-site-command-fixtures
+        run: node test/persistent-runtime.mjs
+      - name: Remove isolated Site command fixture files
+        if: always()
+        run: sudo rm -rf -- "${RUNNER_TEMP}/vhostra-site-command-fixtures"
 
   package:
     if: inputs.gui_only != true
@@ -432,4 +471,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v}" --generate-notes
+        run: |
+          notes="docs/release-notes-$RELEASE_TAG.md"
+          test -s "$notes"
+          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v}" --notes-file "$notes"

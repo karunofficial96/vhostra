@@ -1,12 +1,12 @@
 # Install Vhostra
 
-These instructions describe the published **v1.1.4** release. Download the package for your operating system and CPU from the [official GitHub Releases page](https://github.com/karunofficial96/vhostra/releases). Compare its SHA-256 hash with the release's `SHA256SUMS` file before opening it. A checksum match checks the downloaded bytes against the published file; it does not independently prove that the software is safe.
+These instructions describe the published **v1.1.6** release. Download the package for your operating system and CPU from the [official GitHub Releases page](https://github.com/karunofficial96/vhostra/releases). Compare its SHA-256 hash with the release's `SHA256SUMS` file before opening it. A checksum match checks the downloaded bytes against the published file; it does not independently prove that the software is safe.
 
 Vhostra keeps settings and managed data in your user profile. Replacing or uninstalling the application does not call for deleting Sites, document roots, databases, certificates, backups, or Docker data. Docker Desktop or a compatible Docker Engine with Compose is a separate prerequisite for starting Vhostra services; Vhostra does not install it for you.
 
 ## macOS
 
-Choose the macOS ARM64 DMG for Apple Silicon or the macOS x64 DMG for Intel from the [v1.1.4 release](https://github.com/karunofficial96/vhostra/releases/tag/v1.1.4). Download `SHA256SUMS` and `release-manifest.json` from the same release. In Terminal, substitute the exact name of the DMG you downloaded:
+Choose the macOS ARM64 DMG for Apple Silicon or the macOS x64 DMG for Intel from the [v1.1.6 release](https://github.com/karunofficial96/vhostra/releases/tag/v1.1.6). Download `SHA256SUMS` and `release-manifest.json` from the same release. In Terminal, substitute the exact name of the DMG you downloaded:
 
 ```bash
 shasum -a 256 "ACTUAL_DOWNLOADED_FILENAME.dmg"

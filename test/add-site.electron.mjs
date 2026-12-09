@@ -7,9 +7,11 @@ import { mkdtempSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { app, BrowserWindow } from 'electron'
+
+const { app, BrowserWindow } = createRequire(import.meta.url)('electron')
 
 // Electron's main entry must finish evaluating before its ready event can be
 // dispatched. Keep bootstrap synchronous and start all async setup afterwards.

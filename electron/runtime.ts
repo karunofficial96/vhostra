@@ -172,7 +172,7 @@ export class DockerRuntimeController {
      * container with exactly one Site mounted. It joins only this Vhostra
      * runtime network and its private MariaDB network; it never uses the
      * long-running runtime container, which has every Site mounted. */
-    async runSiteCommand(siteId: string, input: unknown) {
+    async runSiteCommand(siteId: string, input: unknown, options: { signal?: AbortSignal } = {}) {
         const command = validateSiteCommand(input);
         if (!/^[a-f0-9-]{36}$/i.test(siteId)) throw new Error('Choose a valid Site before opening its command line.');
         const state = await this.getState();
@@ -214,8 +214,10 @@ export class DockerRuntimeController {
                 'exec', '-i', '--env', `PHP_INI_SCAN_DIR=/etc/opt/remi/php${php}/php.d:/tmp/vhostra-php.d`,
                 '--user', `${owner.uid}:${owner.gid}`, '--workdir', '/workspace', name,
                 '/bin/bash', '-lc', command,
-            ], 10 * 60_000, 96 * 1024);
-            return { exitCode: result.exitCode, output: redactProgress([result.stdout, result.stderr].filter(Boolean).join('\n').trim()) };
+            ], 10 * 60_000, 96 * 1024, options.signal);
+            const stdout = redactProgress(result.stdout);
+            const stderr = redactProgress(result.stderr);
+            return { exitCode: result.exitCode, stdout, stderr, output: [stdout, stderr].filter(Boolean).join('\n').trim() };
         } finally {
             await this.docker(['rm', '-f', name]).catch(() => undefined);
         }
@@ -3455,18 +3457,23 @@ const execute = (command: string, args: string[], allowFailure = false, output?:
         });
     });
 
-const executeCapture = (command: string, args: string[], timeoutMs: number, maxBytes: number) =>
+const executeCapture = (command: string, args: string[], timeoutMs: number, maxBytes: number, signal?: AbortSignal) =>
     new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+        if (signal?.aborted) { resolve({ exitCode: 130, stdout: '', stderr: '' }); return; }
         const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
         let timedOut = false;
-        const timeout = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, timeoutMs);
-        const force = setTimeout(() => { if (timedOut) child.kill('SIGKILL'); }, timeoutMs + 3000);
-        timeout.unref(); force.unref();
+        let cancelled = false;
+        let force: NodeJS.Timeout | undefined;
+        const scheduleForceKill = () => { if (force) clearTimeout(force); force = setTimeout(() => child.kill('SIGKILL'), 3000); force.unref(); };
+        const timeout = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); scheduleForceKill(); }, timeoutMs);
+        timeout.unref();
+        const abort = () => { cancelled = true; child.kill('SIGTERM'); scheduleForceKill(); };
+        signal?.addEventListener('abort', abort, { once: true });
         let stdout = ''; let stderr = '';
         child.stdout.on('data', chunk => { stdout = (stdout + String(chunk)).slice(-maxBytes); });
         child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-maxBytes); });
-        child.once('error', error => { clearTimeout(timeout); clearTimeout(force); reject(error); });
-        child.once('close', code => { clearTimeout(timeout); clearTimeout(force); resolve({ exitCode: timedOut ? 124 : code ?? 1, stdout, stderr }); });
+        child.once('error', error => { clearTimeout(timeout); if (force) clearTimeout(force); signal?.removeEventListener('abort', abort); reject(error); });
+        child.once('close', code => { clearTimeout(timeout); if (force) clearTimeout(force); signal?.removeEventListener('abort', abort); resolve({ exitCode: cancelled ? 130 : timedOut ? 124 : code ?? 1, stdout, stderr }); });
     });
 function buildFailureSummary(output: string): string {
     const lines = output.split(/\r?\n/).map(line => line.replace(/^(?:#\d+\s+\d+(?:\.\d+)?\s+|\s*=>\s*)/, '').trim()).filter(Boolean);

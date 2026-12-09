@@ -7,7 +7,7 @@ import path from 'node:path'
 import { formatCliError, formatResult, formatStatus, prerequisiteMessage } from '../scripts/cli-format.mjs'
 import { redactProgress } from '../dist-electron/progress.js'
 
-const roots = ['status','start','stop','restart','runtime','service','sites','config','database','php','vhost','hosts','import','web','mariadb','redis','memcached','opcache','cwebp','reset']
+const roots = ['status','start','stop','restart','runtime','service','sites','config','database','php','composer','wp','vhost','hosts','import','web','mariadb','redis','memcached','opcache','cwebp','reset']
 const invoke = (args, root) => spawnSync(process.execPath, ['scripts/vhostra.mjs', ...args], {
   encoding: 'utf8', timeout: 10000,
   env: { ...process.env, VHOSTRA_USER_DATA: root, VHOSTRA_RUNTIME_PROJECT: `vhostra-cli-audit-${process.pid}` },
@@ -21,7 +21,7 @@ test('each CLI command family has local help and invalid syntax fails before bac
       assert.equal(help.status, 0, command + help.stderr)
       assert.match(help.stdout, /Usage:/)
     }
-    for (const args of [['database','list','extra'], ['database','user','delete','missing'], ['database','access','grant','db','user'], ['runtime','status','extra'], ['sites','edit','id'], ['service','mariadb','enable'], ['php','extension','enable'], ['hosts','repair','name','extra'], ['reset','--force'], ['import','apply']]) {
+    for (const args of [['database','list','extra'], ['database','user','delete','missing'], ['database','access','grant','db','user'], ['runtime','status','extra'], ['sites','edit','id'], ['service','mariadb','enable'], ['php','extension','enable'], ['php','--site'], ['composer','--site'], ['wp','--site'], ['hosts','repair','name','extra'], ['reset','--force'], ['import','apply']]) {
       const result = invoke(args, root)
       assert.equal(result.status, 64, args.join(' '))
       assert.doesNotMatch(result.stderr, /at .*\.mjs:\d+/)

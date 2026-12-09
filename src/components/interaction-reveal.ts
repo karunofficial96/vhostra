@@ -16,6 +16,12 @@ function scrollIfNeeded(target: HTMLElement) {
   }
 }
 
+/** Scrolls a newly rendered destination into view without moving when it is
+ * already visible, using the same reduced-motion and fixed-header-aware rules. */
+export function revealContentIntoView(target: HTMLElement) {
+  if (target.isConnected) scrollIfNeeded(target)
+}
+
 /** Reaches newly revealed UI after a direct user action, never during idle refreshes. */
 export function installInteractionReveal(root: HTMLElement) {
   let generation = 0
