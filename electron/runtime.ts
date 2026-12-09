@@ -3386,7 +3386,7 @@ networks:
         const streamable = safeExec || ["up", "build", "pull", "stop", "down", "restart", "start"].includes(action);
         if (this.progress && streamable) this.appendProgress(`Docker Compose: ${action} (${this.scope})`);
         const composeArgs = this.composeArguments(args);
-        if (action === "build") composeArgs.splice(2, 0, "--progress", "plain");
+        if (action === "build") composeArgs.splice(1, 0, "--progress", "plain");
         const result = await execute(this.dockerCommand(), composeArgs, allowFailure,
             streamable ? text => this.appendProgress(text) : undefined, ["up", "build", "pull"].includes(action) || safeExec && args.some(arg => /^dnf (?:install|remove|makecache)/.test(arg)) ? 15 * 60_000 : 120_000);
         if (this.progress && streamable) this.appendProgress(`✓ Docker Compose ${action} completed`);
