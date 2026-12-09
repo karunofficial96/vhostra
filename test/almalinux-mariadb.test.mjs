@@ -12,7 +12,7 @@ test('MariaDB image uses pinned AlmaLinux 10 and signed official 11.8 RPMs on EL
   const entrypoint = await readFile('runtime-image/mariadb/entrypoint.sh', 'utf8')
   const clientConfig = await readFile('runtime-image/mariadb/zz-vhostra-client.cnf', 'utf8')
   assert.match(dockerfile, /FROM almalinux\/10-minimal:10\.3@sha256:/)
-  assert.match(dockerfile, /rpm\.mariadb\.org\/%s\/rhel\/10\/\$basearch/)
+  assert.match(dockerfile, /archive\.mariadb\.org\/mariadb-%s\/yum\/rhel\/10\/\$basearch/)
   assert.match(dockerfile, /MariaDB-server-\$\{MARIADB_PACKAGE_VERSION\}/)
   assert.match(dockerfile, /MariaDB-client-\$\{MARIADB_PACKAGE_VERSION\}/)
   assert.match(dockerfile, /177F4010FE56CA3336300305F1656F24C74CD1D8/)
