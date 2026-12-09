@@ -39,6 +39,7 @@ test('Linux shared logs and certificates retain private modes with host-cleanabl
   assert.match(runtimeSource, /group_add:/)
   assert.match(entrypoint, /chmod 0660 "\$logfile"/)
   assert.match(entrypoint, /chmod 2770 "\$directory"/)
+  assert.match(entrypoint, /vhostra-localhost-vhost/)
   assert.ok(entrypoint.includes("sed -Ei 's/^([[:space:]]*group[[:space:]]+)nobody([[:space:]]*)$/\\1vhostra-host\\2/'"))
   assert.match(entrypoint, /host log group was not configured/)
   assert.match(entrypoint, /chown -R "\$VHOSTRA_HOST_UID:\$VHOSTRA_HOST_GID" \/var\/www\/html\/phpmyadmin/)

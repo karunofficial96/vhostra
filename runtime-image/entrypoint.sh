@@ -25,7 +25,9 @@ if [ -n "${VHOSTRA_HOST_UID:-}" ] || [ -n "${VHOSTRA_HOST_GID:-}" ]; then
     for directory in /var/log/vhostra/sites/*; do
       [ -d "$directory" ] && [ ! -L "$directory" ] || continue
       name=${directory##*/}
-      case "$name" in ????????-????-????-????-????????????) ;; *) continue ;; esac
+      # UUIDs identify external Sites; this one fixed ID is Vhostra's built-in
+      # localhost vhost, whose access log is also opened by the desktop host.
+      case "$name" in ????????-????-????-????-????????????|vhostra-localhost-vhost) ;; *) continue ;; esac
       chgrp "$VHOSTRA_HOST_GID" "$directory"
       chmod 2770 "$directory"
       for logfile in "$directory/access.log" "$directory/error.log"; do
