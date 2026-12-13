@@ -72,6 +72,40 @@ export function classifyMariaDbContainer(state: {
     return 'starting';
 }
 
+/**
+ * A normal runtime candidate includes a consistent, isolated MariaDB snapshot.
+ * Do not start an intentionally stopped database or begin replacement work when
+ * that prerequisite cannot be established.
+ */
+export function candidateDatabaseBlockReason(status: ManagedServiceStatus["state"]): string | null {
+    if (status === "running") return null;
+    if (status === "stopped")
+        return "MariaDB is stopped. Candidate validation for a PHP, web-server, or PHP extension change requires a consistent database snapshot. Start MariaDB in Services and retry; no runtime replacement was attempted.";
+    return `MariaDB is ${status}. Candidate validation for a PHP, web-server, or PHP extension change requires a healthy database. Restore MariaDB to a healthy state and retry; no runtime replacement was attempted.`;
+}
+
+/** Resolve a reset-owned directory against the canonical managed root. Comparing
+ * a realpath root to a merely normalized target falsely rejects macOS paths
+ * whose /var spelling resolves to /private/var. Resolve both sides while
+ * retaining strict descendant, symlink, and directory checks. */
+export async function resolveManagedOwnershipDirectory(rootPath: string, targetPath: string): Promise<string | null> {
+    const root = await fs.realpath(rootPath);
+    const resolved = path.resolve(targetPath);
+    const details = await fs.lstat(resolved).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+    });
+    if (details && (details.isSymbolicLink() || !details.isDirectory()))
+        throw new Error("Ownership repair refused an unexpected managed path.");
+    const canonical = details
+        ? await fs.realpath(resolved)
+        : path.join(await fs.realpath(path.dirname(resolved)), path.basename(resolved));
+    const relative = path.relative(root, canonical);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+        throw new Error("Ownership repair refused a path outside Vhostra storage.");
+    return details ? canonical : null;
+}
+
 let progressSequence = Date.now();
 const actionLabel = (action: string) => ({ start: "Starting", stop: "Stopping", restart: "Restarting", install: "Installing", enable: "Enabling", disable: "Disabling", remove: "Removing" }[action] ?? action);
 const projectName = "vhostra";
@@ -125,6 +159,7 @@ export class DockerRuntimeController {
     prerequisite() { return this.dockerCheck; }
     async checkPrerequisite() { this.dockerCheck = await checkDocker(this.layout.root); return this.dockerCheck; }
     private imageName = "";
+    private forceCandidateValidation = false;
     private htaccessWatchers = new Map<string, FSWatcher>();
     private htaccessRoots = new Map<string, string>();
     private htaccessGeneration = 0;
@@ -497,13 +532,10 @@ export class DockerRuntimeController {
             for (const id of ['web', 'redis', 'memcached'] as const) this.clearRestarting(id);
         }
     }
-    async restart(preserveStopped = false) {
-        const requestedFromRunning = this.snapshot.state === "running";
+    async restart(preserveStopped = false, operationLockHeld = false, sourceWasRunning = this.snapshot.state === "running") {
+        const requestedFromRunning = sourceWasRunning;
         const restoreStopped = preserveStopped && !requestedFromRunning;
-        return this.runExclusive(
-            "stopping",
-            "Restarting Vhostra services…",
-            async () => {
+        const restartTask = async () => {
                 this.markRestarting('web');
                 this.set({
                     state: "stopping",
@@ -532,6 +564,23 @@ export class DockerRuntimeController {
                 const databaseMigration = await this.databaseNeedsAlmaMigration();
                 if (databaseMigration && (!previous || !previousImage))
                     throw new Error("MariaDB migration requires Vhostra's verified prior runtime snapshot and retained original database image. No database data was changed.");
+                const candidateSettingsChanged = Boolean(previous && previousImage && (
+                    this.forceCandidateValidation || runtimeMigration || databaseMigration ||
+                    previous.settings.selectedWebServer !== state.settings.selectedWebServer ||
+                    previous.settings.selectedPhpVersion !== state.settings.selectedPhpVersion ||
+                    JSON.stringify([...previous.settings.php.extensions].sort()) !== JSON.stringify([...state.settings.php.extensions].sort()) ||
+                    JSON.stringify([...(previous.settings.php.disabledExtensions ?? [])].sort()) !== JSON.stringify([...(state.settings.php.disabledExtensions ?? [])].sort())
+                ));
+                // Ordinary PHP/server/extension changes validate a full isolated
+                // database snapshot. Inspect the real Compose service state before
+                // creating recovery artifacts or a candidate, and never silently
+                // start an intentionally stopped MariaDB to satisfy that check.
+                // The explicitly confirmed OS/database migration flow handles its
+                // source database separately and restores its prior running state.
+                if (candidateSettingsChanged && !runtimeMigration && !databaseMigration) {
+                    const blocked = candidateDatabaseBlockReason(await this.databaseStatus());
+                    if (blocked) throw new Error(blocked);
+                }
                 if (runtimeMigration || databaseMigration) {
                     if (!this.confirmAlmaMigration || !(await this.confirmAlmaMigration()))
                         throw new Error("AlmaLinux migration was canceled. The installed runtime, MariaDB container, and database files were left unchanged.");
@@ -588,13 +637,7 @@ export class DockerRuntimeController {
                         { recursive: true, verbatimSymlinks: true, filter: source => path.resolve(source) !== path.resolve(this.layout.runtime.mariaDb) },
                     );
                     await fs.cp(this.layout.configuration.generated, path.join(backup, "generated"), { recursive: true, verbatimSymlinks: true });
-                if (
-                        previous && previousImage && (runtimeMigration || databaseMigration ||
-                        (previous.settings.selectedWebServer !==
-                            state.settings.selectedWebServer ||
-                            previous.settings.selectedPhpVersion !==
-                                state.settings.selectedPhpVersion))
-                    ) {
+                if (candidateSettingsChanged) {
                         this.set({
                             state: "starting",
                             message:
@@ -738,6 +781,7 @@ export class DockerRuntimeController {
                             throw new Error("Restored candidate database inventory does not match the source recovery backup.");
                         await candidate.databaseCompose(["exec", "-T", "mariadb", "mariadb-check", "--check", "--all-databases"]);
                         await candidate.start(false);
+                        await candidate.verifySiteCliExtensions(candidateState);
                         await candidate.compose(["stop", "runtime"]);
                         await candidate.compose(["down"]);
                         await candidate.databaseCompose(["down"]);
@@ -872,8 +916,8 @@ export class DockerRuntimeController {
                     else
                         console.error(`Vhostra retained runtime recovery files at ${backup}; recovery or candidate removal was incomplete.`);
                 }
-            },
-        );
+        };
+        return operationLockHeld ? restartTask() : this.runExclusive("stopping", "Restarting Vhostra services…", restartTask);
     }
     async applyConfiguration() {
         const before = this.snapshot.state;
@@ -1159,267 +1203,142 @@ export class DockerRuntimeController {
         const state = await this.getState();
         const selected = new Set(state.settings.php.extensions);
         const required = new Set(["mysqli", "pdo-mysql", "mysql"]);
-        const disabled = new Set(state.settings.php.disabledExtensions);
-        const configured = new Set([
-            "opcache",
-            "redis",
-            "memcached",
-            ...selected,
-            ...disabled,
-        ]);
+        const disabled = new Set(state.settings.php.disabledExtensions ?? []);
+        const configured = new Set(["opcache", "redis", "memcached", ...selected, ...disabled]);
         if (this.snapshot.state !== "running")
-            return [...configured]
-                .sort()
-                .map((id) => ({
-                    id,
-                    label: extensionLabel(id),
-                    required: required.has(id),
-                    enabled:
-                        id === "opcache"
-                            ? state.settings.php.opcacheEnabled
-                            : selected.has(id) ||
-                              (id === "redis" &&
-                                  state.settings.optionalServices.redis) ||
-                              (id === "memcached" &&
-                                  state.settings.optionalServices.memcached),
-                    installed: false,
-                    category: required.has(id) ? "required" : "selected",
-                    status: "Selected — start the runtime to discover its complete package catalog and actual module state.",
-                }));
-        const raw = await requestLocalHttp(
-            state.settings.ports.http,
-            "/vhostra-extension-state.php",
-        );
-        const loaded = new Set(parseHttpJson<string[]>(raw) ?? []);
-        const extensionFlags = await requestLocalHttp(state.settings.ports.http, "/vhostra-extensions.php");
-        const available: string[] = await this.availablePhpPackages().catch(
-            (): string[] => [],
-        );
-        const packageInstalled = new Set(
-            await this.installedPhpPackages().catch(() => []),
-        );
-        const all = new Set(
-            [...available, ...loaded].map(normalizeExtensionId).filter(Boolean),
-        );
+            return [...configured].sort().map((id) => ({
+                id, label: extensionLabel(id), required: required.has(id),
+                enabled: id === "opcache" ? state.settings.php.opcacheEnabled : selected.has(id) || (id === "redis" && state.settings.optionalServices.redis) || (id === "memcached" && state.settings.optionalServices.memcached),
+                installed: false, requested: selected.has(id) || disabled.has(id), removable: !required.has(id), webInstalled: false, cliInstalled: false,
+                webEnabled: false, cliEnabled: false, pending: true, failed: false,
+                category: required.has(id) ? "required" : "selected",
+                status: "Selected — start the runtime to inspect web and Site CLI extension availability.",
+            }));
+        const [raw, extensionFlags, available, webPackages, cliModules, protectedPackages] = await Promise.all([
+            requestLocalHttp(state.settings.ports.http, "/vhostra-extension-state.php"),
+            requestLocalHttp(state.settings.ports.http, "/vhostra-extensions.php"),
+            this.availablePhpPackages().catch((): string[] => []),
+            this.installedPhpPackages().catch(() => []),
+            this.probeSiteCliExtensions(this.imageName, state.settings.selectedPhpVersion.replace(".", "")).catch((): string[] => []),
+            this.compose(["exec", "-T", "runtime", "cat", "/usr/local/share/vhostra-php-protected"], true).catch(() => ""),
+        ]);
+        const webLoaded = new Set((parseHttpJson<string[]>(raw) ?? []).map(normalizeExtensionId));
+        const cliLoaded = new Set(cliModules.map(normalizeExtensionId));
+        const webInstalledSet = new Set(webPackages);
+        const cliInstalledSet = new Set(await this.installedCliPhpPackages().catch(() => []));
+        const protectedPackageSet = new Set(protectedPackages.split("\n").map(value => normalizeExtensionId(value)).filter(Boolean));
+        const all = new Set([...available, ...webLoaded, ...cliLoaded].map(normalizeExtensionId).filter(Boolean));
         for (const id of configured) all.add(id);
         for (const id of required) all.add(id);
-        return [...all]
-            .sort((a, b) => extensionLabel(a).localeCompare(extensionLabel(b)))
-            .map((id) => {
-                const actual =
-                    id === "opcache"
-                        ? loaded.has("Zend OPcache") && extensionFlags.includes("opcache:1")
-                        : id === "mysql"
-                          ? loaded.has("mysqli") && loaded.has("pdo_mysql")
-                          : [...loaded].map(normalizeExtensionId).includes(id);
-                const dependency =
-                    (id === "redis" && state.settings.optionalServices.redis) ||
-                    (id === "memcached" &&
-                        state.settings.optionalServices.memcached);
-                const isRequired = required.has(id);
-                const managedPackage = packageInstalled.has(id);
-                const installed = managedPackage || actual || (id === "opcache" && loaded.has("Zend OPcache"));
-                const enabled = actual;
-                const supported =
-                    available.includes(id) ||
-                    actual ||
-                    isRequired ||
-                    dependency ||
-                    id === "opcache";
-                const category = isRequired
-                    ? "required"
-                    : dependency || id === "redis" || id === "memcached"
-                      ? "dependency-managed"
-                      : !supported
-                        ? "unsupported"
-                        : actual && !managedPackage
-                          ? "core"
-                          : actual
-                            ? "installed-enabled"
-                            : installed
-                              ? "installed-disabled"
-                              : "available";
-                return {
-                    id,
-                    label: extensionLabel(id),
-                    required: isRequired,
-                    enabled,
-                    installed,
-                    category,
-                    status: isRequired
-                        ? "Required by Vhostra"
-                        : dependency || id === "redis" || id === "memcached"
-                          ? `Managed with the matching service in Services — ${actual ? "enabled" : "disabled"}`
-                          : !supported
-                            ? "Unsupported or unavailable for the selected PHP version"
-                            : actual && !managedPackage
-                              ? "Built-in/Core"
-                              : actual
-                                ? "Installed and enabled"
-                                : installed
-                                  ? "Installed but disabled"
-                                  : "Available to install",
-                };
-            });
+        const modulePresent = (modules: Set<string>, id: string) => extensionModuleNames(id).every(name => modules.has(normalizeExtensionId(name)));
+        return [...all].sort((a, b) => extensionLabel(a).localeCompare(extensionLabel(b))).map((id) => {
+            const webEnabled = id === "opcache" ? webLoaded.has("opcache") && extensionFlags.includes("opcache:1") : id === "mysql" ? webLoaded.has("mysqli") && webLoaded.has("pdo-mysql") : modulePresent(webLoaded, id);
+            const cliEnabled = id === "opcache" ? cliLoaded.has("opcache") : id === "mysql" ? cliLoaded.has("mysqli") && cliLoaded.has("pdo-mysql") : modulePresent(cliLoaded, id);
+            const dependency = (id === "redis" && state.settings.optionalServices.redis) || (id === "memcached" && state.settings.optionalServices.memcached);
+            const dependencyManaged = id === "redis" || id === "memcached";
+            const isRequired = required.has(id);
+            const webInstalled = webInstalledSet.has(id) || webEnabled && !available.includes(id);
+            const cliInstalled = cliInstalledSet.has(id) || cliEnabled && !available.includes(id);
+            const installed = webInstalled && cliInstalled;
+            const requested = selected.has(id) || disabled.has(id);
+            const requestedEnabled = id === "opcache" ? state.settings.php.opcacheEnabled : selected.has(id) || (id === "redis" && state.settings.optionalServices.redis) || (id === "memcached" && state.settings.optionalServices.memcached);
+            const enabled = webEnabled && cliEnabled;
+            const removable = !isRequired && !dependencyManaged && !protectedPackageSet.has(id);
+            const supported = available.includes(id) || webEnabled || cliEnabled || isRequired || dependency || id === "opcache";
+            const pending = requested && (!webInstalled || !cliInstalled || requestedEnabled && (!webEnabled || !cliEnabled) || !requestedEnabled && (webEnabled || cliEnabled));
+            const failed = this.extensionReconciliationFailures.has(id);
+            const category = isRequired ? "required" : dependency || id === "redis" || id === "memcached" ? "dependency-managed" : !supported ? "unsupported" : webEnabled && cliEnabled && !webInstalled ? "core" : installed && enabled && webEnabled && cliEnabled ? "installed-enabled" : installed ? "installed-disabled" : "available";
+            const mismatch = webEnabled && !cliEnabled ? "web PHP has it loaded; Site CLI does not" : cliEnabled && !webEnabled ? "Site CLI has it loaded; web PHP does not" : !webInstalled || !cliInstalled ? "package is missing from one or both PHP runtimes" : "web and Site CLI state differs from the saved selection";
+            const status = failed ? `Reconciliation failed — ${this.extensionReconciliationFailures.get(id)}` : pending ? `Pending reconciliation — ${mismatch}` : isRequired ? "Required by Vhostra" : dependency || id === "redis" || id === "memcached" ? `Managed with the matching service in Services — ${webEnabled && cliEnabled ? "enabled in web and Site CLI PHP" : "not fully available"}` : !supported ? "Unsupported or unavailable for the selected PHP version" : webEnabled && cliEnabled ? `Available in web PHP and Site CLI${removable ? "" : "; package is required by the runtime or another installed package"}` : webEnabled ? `Loaded by web PHP; unavailable to Site CLI${removable ? "" : "; package is required by the runtime or another installed package"}` : cliEnabled ? `Loaded by Site CLI; unavailable to web PHP${removable ? "" : "; package is required by the runtime or another installed package"}` : installed ? "Installed in web PHP and Site CLI but disabled" : `Available to install${removable ? "" : "; package cannot be removed while required by the runtime"}`;
+            return { id, label: extensionLabel(id), required: isRequired, removable, enabled, installed, requested, webInstalled, cliInstalled, webEnabled, cliEnabled, pending, failed, category, status };
+        });
     }
-    /** Installs or removes one catalogued optional selected-SAPI package in the running
-     * Vhostra container, then verifies the package/module state before returning.
-     * Core, required, and dependency-managed entries are deliberately protected. */
-    async managePhpExtension(
-        id: string,
-        action: "install" | "enable" | "disable" | "remove",
-    ) {
+
+    private extensionReconciliationFailures = new Map<string, string>();
+
+    /** Change persisted intent, build/validate the immutable replacement, and roll back intent if validation fails. */
+    async managePhpExtension(id: string, action: "install" | "enable" | "disable" | "remove", persistSettings?: (settings: AppState["settings"]) => Promise<unknown>) {
         const extension = normalizeExtensionId(id);
-        if (!/^[a-z0-9][a-z0-9-]*$/.test(extension))
-            throw new Error("Invalid PHP extension identifier.");
-        if (
-            [
-                "mysqli",
-                "pdo-mysql",
-                "pdo_mysql",
-                "mysql",
-                "opcache",
-                "redis",
-                "memcached",
-            ].includes(extension)
-        )
-            throw new Error(
-                `${extensionLabel(extension)} is required or dependency-managed and cannot be changed here.`,
-            );
-        if (this.snapshot.state !== "running")
-            throw new Error(
-                "Start the Vhostra runtime before changing PHP extensions.",
-            );
+        if (!/^[a-z0-9][a-z0-9-]*$/.test(extension)) throw new Error("Invalid PHP extension identifier.");
+        if (["mysqli", "pdo-mysql", "pdo_mysql", "mysql", "opcache", "redis", "memcached"].includes(extension))
+            throw new Error(`${extensionLabel(extension)} is required or dependency-managed and cannot be changed here.`);
+        if (this.snapshot.state !== "running") throw new Error("Start the Vhostra runtime before changing PHP extensions.");
+        if (!persistSettings) throw new Error("PHP extension changes require the settings store to persist desired runtime state.");
         const available = new Set(await this.availablePhpPackages());
-        if (!available.has(extension))
-            throw new Error(
-                `${extensionLabel(extension)} is not an installable extension package for both selected PHP servers.`,
-            );
+        if (!available.has(extension)) throw new Error(`${extensionLabel(extension)} is not an installable extension package for both selected PHP implementations.`);
+        if (action === "remove") {
+            const protectedPackages = await this.compose(["exec", "-T", "runtime", "cat", "/usr/local/share/vhostra-php-protected"], true).catch(() => "");
+            if (new Set(protectedPackages.split("\n").map(value => normalizeExtensionId(value))).has(extension))
+                throw new Error(`${extensionLabel(extension)} cannot be removed because an installed runtime package depends on it. Disable it to unload supported PHP module files, or remove its dependent package first.`);
+        }
+        return this.runExclusive("starting", `${actionLabel(action)} PHP extension ${extensionLabel(extension)}…`, async () => {
+            const before = await this.getState();
+            const wasEnabled = before.settings.php.extensions.includes(extension);
+            const wasDisabled = (before.settings.php.disabledExtensions ?? []).includes(extension);
+            const installedInImage = wasEnabled || wasDisabled;
+            if (action === "enable" && !installedInImage) throw new Error(`${extensionLabel(extension)} is not installed. Choose Install first.`);
+            if (action === "disable" && !wasEnabled) throw new Error(`${extensionLabel(extension)} is not enabled.`);
+            if (action === "remove" && !installedInImage) return this.listPhpExtensions();
+            const extensions = new Set(before.settings.php.extensions);
+            const disabledExtensions = new Set(before.settings.php.disabledExtensions ?? []);
+            if (action === "install" || action === "enable") { extensions.add(extension); disabledExtensions.delete(extension); }
+            else if (action === "disable") { extensions.delete(extension); disabledExtensions.add(extension); }
+            else { extensions.delete(extension); disabledExtensions.delete(extension); }
+            const nextSettings = { ...before.settings, php: { ...before.settings.php, extensions: [...extensions].sort(), disabledExtensions: [...disabledExtensions].sort() } };
+            const unchanged = JSON.stringify(nextSettings.php.extensions) === JSON.stringify([...before.settings.php.extensions].sort()) && JSON.stringify(nextSettings.php.disabledExtensions) === JSON.stringify([...(before.settings.php.disabledExtensions ?? [])].sort());
+            if (unchanged) {
+                const current = await this.listPhpExtensions();
+                const item = current.find(entry => entry.id === extension);
+                const satisfied = Boolean(item && !item.pending && (action === "remove" ? !item.webInstalled && !item.cliInstalled : action === "disable" ? !item.webEnabled && !item.cliEnabled : item.webInstalled && item.cliInstalled && item.webEnabled && item.cliEnabled));
+                if (satisfied) return current;
+            }
+            if (!existsSync(path.join(this.runtimeRoot, "healthy-state.json"))) throw new Error("A verified runtime snapshot is required before changing PHP extensions. No settings or runtime files were changed.");
+            await persistSettings(nextSettings);
+            try {
+                this.forceCandidateValidation = true;
+                try { await this.restart(false, true, true); }
+                finally { this.forceCandidateValidation = false; }
+                this.extensionReconciliationFailures.delete(extension);
+                const inventory = await this.listPhpExtensions();
+                const item = inventory.find(entry => entry.id === extension);
+                if (!item || item.pending || (action === "remove" ? item.webInstalled || item.cliInstalled : action === "disable" ? item.webEnabled || item.cliEnabled : !item.webInstalled || !item.cliInstalled || !item.webEnabled || !item.cliEnabled))
+                    throw new Error(`${extensionLabel(extension)} did not reach the requested web and Site CLI state (web package: ${item?.webInstalled ? "installed" : "missing"}; CLI package: ${item?.cliInstalled ? "installed" : "missing"}; web module: ${item?.webEnabled ? "loaded" : "unavailable"}; CLI module: ${item?.cliEnabled ? "loaded" : "unavailable"}; pending: ${item?.pending ?? true}).`);
+                return inventory;
+            } catch (error) {
+                await persistSettings(before.settings);
+                this.extensionReconciliationFailures.set(extension, error instanceof Error ? error.message : String(error));
+                throw error;
+            }
+        });
+    }
+
+    private async verifySiteCliExtensions(state: AppState) {
+        const modules = new Set((await this.probeSiteCliExtensions(this.imageName, state.settings.selectedPhpVersion.replace(".", ""))).map(normalizeExtensionId));
+        for (const extension of state.settings.php.extensions)
+            if (!extensionModuleNames(extension).every(name => modules.has(normalizeExtensionId(name))))
+                throw new Error(`The selected PHP extension “${extension}” is not available through the fresh Site CLI container.`);
+        for (const extension of state.settings.php.disabledExtensions ?? [])
+            if (extensionModuleNames(extension).some(name => modules.has(normalizeExtensionId(name))))
+                throw new Error(`The disabled PHP extension “${extension}” is still loaded by the fresh Site CLI container.`);
+    }
+
+    private async probeSiteCliExtensions(image: string, php: string): Promise<string[]> {
+        if (!image || !/^vhostra-runtime:build-[a-f0-9]{24}$/.test(image)) throw new Error("A verified Vhostra runtime image is unavailable for the Site CLI probe.");
+        const script = "echo json_encode(get_loaded_extensions());";
+        const output = await this.docker(["run", "--rm", "--network", "none", "--cpus", "1", "--memory", "256m", "--pids-limit", "32", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "--env", `VHOSTRA_LSPHP_VERSION=${php}`, "--env", "HOME=/tmp/home", "--entrypoint", "/usr/local/bin/vhostra-site-cli", image, "php", "-r", script]);
+        let modules: string[];
+        try { modules = JSON.parse(output.trim()) as string[]; }
+        catch { throw new Error("Site CLI did not return a valid PHP module inventory."); }
+        if (!Array.isArray(modules) || modules.some(module => typeof module !== "string")) throw new Error("Site CLI did not return a valid PHP module inventory.");
+        return modules;
+    }
+
+    private async installedCliPhpPackages() {
         const state = await this.getState();
         const php = state.settings.selectedPhpVersion.replace(".", "");
-        const packageName = phpExtensionRpm(state.settings.selectedWebServer, php, extension);
-        return this.runExclusive(
-            "starting",
-            `${actionLabel(action)} PHP extension ${extensionLabel(extension)}…`,
-            async () => {
-                if (action === "install" || action === "enable") {
-                    if (!(await this.installedPhpPackages()).includes(extension)) await this.compose([
-                        "exec",
-                        "-T",
-                        "runtime",
-                        "/bin/sh",
-                        "-lc",
-                        `dnf install -y --setopt=install_weak_deps=False ${packageName} && dnf clean all`,
-                    ]);
-                    // Package-maintained extension INI files are normally enabled by default.
-                    // Where one is explicitly disabled, restore its exact package module line.
-                    await this.configureRuntimePhpExtension(
-                        php,
-                        extension,
-                        true,
-                    );
-                } else if (action === "disable") {
-                    const output = await this.compose([
-                        "exec",
-                        "-T",
-                        "runtime",
-                        "/bin/sh",
-                        "-lc",
-                        state.settings.selectedWebServer === 'openlitespeed'
-                            ? `find /usr/local/lsws/lsphp${php}/etc/php.d -maxdepth 1 -name '*${extension}*.ini' -type f -print -quit`
-                            : `find /etc/opt/remi/php${php}/php.d -maxdepth 1 -name '*${extension}*.ini' -print -quit`,
-                    ]);
-                    if (!output.trim())
-                        throw new Error(
-                            `${extensionLabel(extension)} has no independently disableable module configuration.`,
-                        );
-                    await this.configureRuntimePhpExtension(
-                        php,
-                        extension,
-                        false,
-                    );
-                } else {
-                    const plan = await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc",
-                        `dnf remove --assumeno --setopt=clean_requirements_on_remove=False ${packageName}`], true);
-                    const removals = plan.split(/\r?\n/).flatMap(line => {
-                        const rpm = line.match(/^\s*([a-zA-Z0-9._+-]+)\s+(?:x86_64|aarch64|noarch)\s+\S/);
-                        const legacy = line.match(/^Remv\s+(\S+)/);
-                        return rpm ? [rpm[1]] : legacy ? [legacy[1]] : [];
-                    });
-                    const dependencies = [...new Set(removals.filter(name => name !== packageName))];
-                    if (!removals.includes(packageName))
-                        throw new Error(`Cannot verify the DNF removal plan for ${extensionLabel(extension)}. No packages were removed.`);
-                    if (dependencies.length)
-                        throw new Error(`Cannot remove ${extensionLabel(extension)} because other installed packages depend on it: ${dependencies.join(", ")}. No packages were removed.`);
-                    await this.configureRuntimePhpExtension(php, extension, false);
-                    await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", `dnf remove -y --setopt=clean_requirements_on_remove=False ${packageName} && dnf clean all`]);
-                }
-                await this.compose([
-                    "exec",
-                    "-T",
-                    "runtime",
-                    "supervisorctl",
-                    "restart",
-                    "web",
-                    ...(state.settings.selectedWebServer !== "openlitespeed" ? ["php-backend"] : []),
-                ]);
-                // LSAPI workers survive a parent restart on some OLS builds. They are
-                // Vhostra-owned children inside this container, so retire them to force
-                // the selected LSPHP php.ini to be read on the next request.
-                await this.compose([
-                    "exec",
-                    "-T",
-                    "runtime",
-                    "/bin/sh",
-                    "-lc",
-                    "pkill -u nobody -x lsphp || true",
-                ]);
-                const installed =
-                    (
-                        await this.compose([
-                            "exec",
-                            "-T",
-                            "runtime",
-                            "/bin/sh",
-                            "-lc",
-                            `rpm -q ${packageName} >/dev/null 2>&1 && echo installed || true`,
-                        ])
-                    ).trim() === "installed";
-                if ((action === "install" || action === "enable") && !installed)
-                    throw new Error(
-                        `${extensionLabel(extension)} package installation could not be verified.`,
-                    );
-                if (action === "remove" && installed)
-                    throw new Error(
-                        `${extensionLabel(extension)} package removal could not be verified.`,
-                    );
-                const raw = await requestLocalHttp(
-                    state.settings.ports.http,
-                    "/vhostra-extension-state.php",
-                );
-                const loaded = new Set(
-                    (parseHttpJson<string[]>(raw) ?? []).map(
-                        normalizeExtensionId,
-                    ),
-                );
-                if (
-                    (action === "install" || action === "enable") &&
-                    !loaded.has(extension)
-                )
-                    throw new Error(
-                        `${extensionLabel(extension)} package changed, but the selected PHP web runtime did not load it.`,
-                    );
-                if (
-                    (action === "disable" || action === "remove") &&
-                    loaded.has(extension)
-                )
-                    throw new Error(
-                        `${extensionLabel(extension)} is still loaded by the selected PHP web runtime.`,
-                    );
-                await this.refresh();
-                return this.listPhpExtensions();
-            },
-        );
+        const prefix = `php${php}-php-`;
+        const output = await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", `rpm -qa --qf '%{NAME}\n' | sed -n 's/^${prefix}//p;s/^${prefix}pecl-//p;s/^${prefix}pecl-redis6$/redis/p' | sed 's/^pecl-//;s/^redis6$/redis/' | sort -u`], true);
+        return output.split("\n").map(value => value.trim()).filter(value => /^[a-z0-9][a-z0-9-]*$/.test(value));
     }
     async getCwebpStatus() {
         const enabled = (await this.getState()).settings.php.cwebpEnabled;
@@ -2300,7 +2219,8 @@ foreach (['localhost', '127.0.0.1'] as $host) {
         };
         await hashFiles(imageRoot);
         hash.update(JSON.stringify([state.settings.selectedPhpVersion,
-            [...new Set([...state.settings.php.extensions, ...state.settings.php.disabledExtensions])].sort(), state.settings.php.cwebpEnabled]));
+            [...new Set(state.settings.php.extensions)].sort(),
+            [...new Set(state.settings.php.disabledExtensions ?? [])].sort(), state.settings.php.cwebpEnabled]));
         this.imageName = `vhostra-runtime:build-${hash.digest("hex").slice(0, 24)}`;
         await fs.writeFile(
             this.composeFile,
@@ -2667,12 +2587,10 @@ foreach (['localhost', '127.0.0.1'] as $host) {
             )?.map(normalizeExtensionId) ?? [],
         );
         for (const extension of state.settings.php.extensions)
-            if (!modules.has(normalizeExtensionId(extension)))
-                throw new Error(
-                    `The selected PHP extension “${extension}” is not enabled in the replacement LSPHP runtime.`,
-                );
-        for (const extension of state.settings.php.disabledExtensions)
-            if ([...modules].map(normalizeExtensionId).includes(normalizeExtensionId(extension))) throw new Error(`The disabled PHP extension “${extension}” is still loaded in the replacement runtime.`);
+            if (!extensionModuleNames(extension).every(name => modules.has(normalizeExtensionId(name))))
+                throw new Error(`The selected PHP extension “${extension}” is not fully enabled in the replacement web runtime.`);
+        for (const extension of state.settings.php.disabledExtensions ?? [])
+            if (extensionModuleNames(extension).some(name => modules.has(normalizeExtensionId(name)))) throw new Error(`The disabled PHP extension “${extension}” is still loaded in the replacement runtime.`);
         // Exercise the selected frontend's PHP extensions, not only daemon tools.
         const cacheHealth = await ready(ports.http, "/vhostra-cache-health.php");
         for (const service of ["redis", "memcached"] as const) {
@@ -3316,14 +3234,8 @@ networks:
      * This makes native Linux cleanup possible without sudo or broad chmods. */
     private async reassignManagedDirectory(image: string, target: string) {
         if (typeof process.getuid !== "function" || typeof process.getgid !== "function") return;
-        const root = await fs.realpath(this.layout.root);
-        const resolved = path.resolve(target);
-        if (!resolved.startsWith(`${root}${path.sep}`)) throw new Error("Ownership repair refused a path outside Vhostra storage.");
-        const details = await fs.lstat(resolved).catch(() => null);
-        if (!details) return;
-        if (details.isSymbolicLink() || !details.isDirectory()) throw new Error("Ownership repair refused an unexpected managed path.");
-        const canonical = await fs.realpath(resolved);
-        if (!canonical.startsWith(`${root}${path.sep}`)) throw new Error("Ownership repair refused a redirected managed path.");
+        const canonical = await resolveManagedOwnershipDirectory(this.layout.root, target);
+        if (!canonical) return;
         // Docker's mount parser is CSV-based. Quote the complete source field
         // (and double embedded quotes) so spaces/commas stay within this path.
         const mountSource = canonical.replace(/"/g, '""');
@@ -3573,6 +3485,9 @@ const parseHttpJson = <T>(value: string): T | null => {
         return null;
     }
 };
+const extensionModuleNames = (extension: string) => normalizeExtensionId(extension) === "xml"
+    ? ["dom", "xml", "xmlwriter", "xmlreader", "SimpleXML"]
+    : [extension];
 const normalizeExtensionId = (value: string) =>
     value
         .trim()
@@ -3777,6 +3692,7 @@ services:
       args:
         LSPHP_VERSION: ${q(php)}
         LSPHP_EXTENSIONS: ${q([...new Set([...state.settings.php.extensions, ...state.settings.php.disabledExtensions])].join(","))}
+        LSPHP_DISABLED_EXTENSIONS: ${q([...new Set(state.settings.php.disabledExtensions ?? [])].sort().join(","))}
         VHOSTRA_CWEBP: ${q(state.settings.php.cwebpEnabled)}
       labels:
         com.vhostra.managed: "true"

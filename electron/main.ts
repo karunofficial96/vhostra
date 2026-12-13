@@ -1108,34 +1108,7 @@ function registerIpc() {
             _event,
             id: string,
             action: "install" | "enable" | "disable" | "remove",
-        ) => {
-            const catalog = await services.managePhpExtension(id, action);
-            const state = await store.getState();
-            // Persist only optional user-directed selections. Runtime-managed add-on
-            // dependencies and protected modules never become ordinary preferences.
-            const extensions =
-                action === "install" || action === "enable"
-                    ? [...new Set([...state.settings.php.extensions, id])]
-                    : state.settings.php.extensions.filter(
-                          (value) => value !== id,
-                      );
-            const disabledExtensions =
-                action === "disable"
-                    ? [
-                          ...new Set([
-                              ...state.settings.php.disabledExtensions,
-                              id,
-                          ]),
-                      ]
-                    : state.settings.php.disabledExtensions.filter(
-                          (value) => value !== id,
-                      );
-            await store.saveSettings({
-                ...state.settings,
-                php: { ...state.settings.php, extensions, disabledExtensions },
-            });
-            return catalog;
-        },
+        ) => services.managePhpExtension(id, action, (settings) => store.saveSettings(settings)),
     );
     handle("vhostra:get-cwebp-status", () => services.getCwebpStatus());
     handle(

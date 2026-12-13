@@ -31,6 +31,58 @@ for backup, restore, cutover, recovery and supported series details. The old
 raw data directory and local recovery material are retained; old and new
 MariaDB processes never share a writable data directory.
 
+## PHP extension image state
+
+Optional PHP extensions are desired-state inputs to the runtime image, not
+mutations applied only to a running container. Vhostra installs the matching
+package for the selected web PHP distribution and Remi CLI distribution during
+image construction. The entrypoint enables or disables each package's own INI
+files in both trees; binaries are never copied between distributions. The
+selected extension list participates in the image identity, so a fresh Site
+CLI container receives the same package and module state without installing
+anything at command time.
+
+The PHP UI reports saved intent, package presence and effective web/CLI module
+availability separately. Candidate runtime validation checks the selected web
+PHP response and invokes PHP through the Site CLI wrapper before promotion.
+Install, enable, disable and removal use the existing recovery transaction;
+validation failure restores the prior configuration and runtime. A saved
+selection is reevaluated when PHP/server settings change, during runtime
+recreation and when an application upgrade regenerates the image. Before this
+desired-state correction, extension actions installed packages or changed INI
+files only in the running container; they did not persist the selection in
+Vhostra settings. Those container-only changes are not automatically migrated
+and may disappear when a new immutable image is built. Existing users should
+record the enabled optional extensions before upgrading, then select/install
+the ones still needed in the PHP screen after the update. The saved selection
+is then reconciled and validated against both web PHP and a fresh Site CLI.
+Package repositories and binary availability remain platform specific; images are built for the host architecture, and an unavailable
+matching package causes safe candidate failure rather than a cross-SAPI binary
+substitution. The build records reverse RPM dependencies for the optional
+extension catalog; the UI and command layer reject removal while an installed
+runtime or another installed package requires that RPM. Such packages may
+still be disabled when their module INIs are independently toggleable. XML
+tracks DOM, XML, XMLWriter, XMLReader and SimpleXML as a group while leaving
+the core `libxml` module enabled. Candidate validation temporarily copies the registered Site
+roots and a logical database snapshot using the established recovery flow, so
+allow additional local disk space and validation time.
+
+Ordinary PHP, web-server, and PHP extension candidate changes also validate a
+consistent isolated database snapshot. MariaDB must be healthy for those
+changes. If it is intentionally stopped, Vhostra fails before candidate or
+recovery artifacts are created and leaves the database stopped and the current
+runtime available; start MariaDB in Services before retrying. An unhealthy,
+unavailable, or not-yet-created database produces an actionable preflight
+message. This ordinary-change preflight is separate from the confirmed
+AlmaLinux migration transaction, which records and restores the source
+database's original running state.
+
+The [PHP extension compatibility matrix](php-extension-compatibility-matrix.md)
+records isolated Linux ARM64 checks for PHP 8.1–8.5 across OpenLiteSpeed,
+Apache, and Nginx, including web-SAPI/fresh-Site-CLI XML parity and PHP 8.4's
+extension lifecycle. It documents the PHP 8.1 Laravel advisory limitation and
+an incomplete amd64-emulation attempt; neither is represented as a pass.
+
 ## Local HTTPS status
 
 The current development implementation creates a per-installation local CA
