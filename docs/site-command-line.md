@@ -37,6 +37,15 @@ Composer itself runs under the Site's selected PHP runtime. Its version, the run
 
 Native Linux ARM64 runtime checks passed for PHP 8.1, 8.2, 8.3, 8.4 and 8.5 with OpenLiteSpeed, Apache and Nginx. The detailed results and unverified platforms are in the [PHP extension compatibility matrix](php-extension-compatibility-matrix.md).
 
+The non-publishing Site CLI acceptance workflow passed on candidate commit
+`83dbf51b7e38d81625e1253d2bece7e8c182a341` (run
+[49159164204](https://github.com/karunofficial96/vhostra/actions/runs/49159164204)).
+It exercised PHP 8.4.28, Composer 2.11.3, WP-CLI 3.0.1, Laravel/Artisan, and
+PHP/web/combined runtime switches with an existing XML extension selection.
+The separate 15-combination matrix is the evidence for explicit fresh Site CLI
+XML module probes and Composer `check-platform-reqs` with and without dev
+requirements; those exact checks were not part of this acceptance job.
+
 ### Existing installation upgrade
 
 Follow the [Vhostra 1.1.8 upgrade procedure](upgrade-v1.1.8.md). Existing installs must manually reconcile optional extensions that were installed only inside the old runtime container; Vhostra cannot reliably infer which such package changes reflected user intent. PHP/server/extension candidate changes require healthy MariaDB and fail before candidate creation when it is stopped or unavailable. See the [compatibility matrix](php-extension-compatibility-matrix.md) for actual lifecycle evidence and platform gaps.

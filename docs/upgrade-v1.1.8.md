@@ -5,6 +5,18 @@ Vhostra 1.1.8 is prepared for approval and is not published. Do not install it
 until its release is approved and the official release artifacts and checksums
 are available.
 
+The unpublished candidate at commit
+`83dbf51b7e38d81625e1253d2bece7e8c182a341` passed non-publishing packaging
+workflow run [49156714832](https://github.com/karunofficial96/vhostra/actions/runs/49156714832)
+and Site CLI acceptance run
+[49159164204](https://github.com/karunofficial96/vhostra/actions/runs/49159164204).
+The ten candidate installers and their independently verified SHA-256 values
+are recorded in [the v1.1.8 release notes](release-notes-v1.1.8.md). Do not use
+these candidate artifacts as a substitute for the checksums published with an
+approved release. Windows packages are unsigned; macOS packages are ad hoc
+signed and unnotarized. Native runtime acceptance across all operating systems
+and architectures is incomplete.
+
 ## Before replacing the application
 
 1. In Vhostra, record the selected PHP version and web server, the enabled and

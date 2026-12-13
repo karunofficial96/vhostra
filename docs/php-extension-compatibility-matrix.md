@@ -162,9 +162,16 @@ than an automatic data migration, and it must be included in user-facing 1.1.8
 upgrade notes.
 
 The focused Docker transition fixture and preflight unit test passed after the
-correction. The full Vhostra suite now passes 216 tests; the production build
-and `git diff --check` pass. These results do not close native x86_64, Windows,
-or other platform acceptance.
+correction. The full Vhostra suite now passes 217 tests; the production build
+and `git diff --check` pass. A subsequent Site CLI acceptance workflow also
+passed for candidate commit `83dbf51b7e38d81625e1253d2bece7e8c182a341`, using
+PHP 8.4.28, Composer 2.11.3 and WP-CLI 3.0.1 through the managed Site runner.
+It exercised Laravel/Artisan and a runtime switch with the saved XML
+extension selection. The direct fresh-CLI XML module probes and Composer
+full/production platform checks remain evidenced by the separate 15-combination
+ARM64 matrix; that Site CLI workflow did not rerun those specific commands.
+These results do not close native x86_64, Windows, or other platform
+acceptance.
 
 The earlier `persistent-controls-runtime.mjs` teardown refusal was a canonical
 path alias mismatch: the ownership guard compared a realpathed managed root

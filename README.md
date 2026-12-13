@@ -224,7 +224,7 @@ npm run typecheck
 npm run build
 ```
 
-The build compiles the React renderer and Electron main process. The [distribution workflow](.github/workflows/package-native.yml) builds ten platform packages and verifies their checksums and packaged launchers. See the [distribution notes](docs/distribution.md) for the artifact matrix and the [draft v1.0.8 release notes](docs/release-notes-v1.0.8.md).
+The build compiles the React renderer and Electron main process. The [distribution workflow](.github/workflows/package-native.yml) builds ten platform packages and verifies their checksums and packaged launchers. See the [distribution notes](docs/distribution.md) for the artifact matrix and the [prepared v1.1.8 release notes](docs/release-notes-v1.1.8.md). Vhostra 1.1.8 is not yet published; final approval and the release workflow remain pending.
 
 ## Project structure
 
