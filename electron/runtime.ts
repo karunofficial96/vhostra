@@ -160,6 +160,7 @@ export class DockerRuntimeController {
     async checkPrerequisite() { this.dockerCheck = await checkDocker(this.layout.root); return this.dockerCheck; }
     private imageName = "";
     private forceCandidateValidation = false;
+    private apacheValidationCaptured = false;
     private htaccessWatchers = new Map<string, FSWatcher>();
     private htaccessRoots = new Map<string, string>();
     private htaccessGeneration = 0;
@@ -832,6 +833,14 @@ export class DockerRuntimeController {
                     if (candidate) {
                         const output = await candidate.compose(["logs", "--no-color", "--tail", "60", "runtime"]).catch(() => "Candidate logs unavailable.");
                         for (const line of output.split(/\r?\n/)) this.appendProgress(`Candidate failure: ${line}`);
+                        await candidate.captureCandidateFailureDiagnostics(state.settings.selectedWebServer).catch(() => {
+                            this.appendProgress("Candidate runtime inspection was unavailable before cleanup.");
+                        });
+                        // The GUI acceptance harness subscribes to these snapshots
+                        // so failure evidence is retained before the candidate is
+                        // removed, even when the operation exits before the normal
+                        // progress notification timer fires.
+                        this.listeners.forEach((listener) => listener());
                     }
                     if (candidate)
                         await candidate
@@ -2526,19 +2535,27 @@ foreach (['localhost', '127.0.0.1'] as $host) {
     private async healthCheck(server: WebServer, verifiedState?: AppState) {
         const state = verifiedState ?? (await this.getState());
         const ready = async (port: number, requestPath = "/") => {
+            const startedAt = Date.now();
+            let lastResponse = "no response";
             for (let attempt = 0; attempt < 20; attempt += 1) {
                 const response = await requestLocalHttp(port, requestPath);
                 if (/^HTTP\/\d(?:\.\d)? 200(?:\s|$)/.test(response)) return response;
+                const status = response.match(/^HTTP\/\d(?:\.\d)?\s+\d{3}(?:\s+[^\r\n]*)?/i)?.[0];
+                lastResponse = status ?? (response ? "non-HTTP response" : "connection failed");
                 await wait(1_000);
             }
+            this.appendProgress(`Health probe failed: server=${server}; path=${requestPath}; port=${port}; attempts=20; elapsed=${Date.now() - startedAt}ms; last=${lastResponse}`);
             return "";
         };
         const ports = state.settings.ports;
         this.appendProgress(`Checking ${server} HTTP health…`);
         if (!(await ready(ports.http)))
+        {
+            if (server === "apache") await this.captureApacheConfigurationCheck();
             throw new Error(
                 `The ${server} runtime did not pass its localhost health check.`,
             );
+        }
         this.appendProgress(`✓ ${server} HTTP healthy`);
         this.appendProgress("Checking selected PHP runtime…");
         const php = await ready(ports.http, "/vhostra-health.php");
@@ -2631,6 +2648,62 @@ foreach (['localhost', '127.0.0.1'] as $host) {
                     "The requested cwebp binary is unavailable in the Vhostra runtime.",
                 );
         }
+    }
+
+    /** Capture only allow-listed state for this disposable Compose project. */
+    private async captureCandidateFailureDiagnostics(server: WebServer) {
+        const ids = (await this.compose(["ps", "--all", "--quiet"], true)).trim().split(/\s+/).filter(Boolean);
+        if (!ids.length) {
+            this.appendProgress("Candidate container status: no containers remained before cleanup.");
+            return;
+        }
+        const rows = JSON.parse(await this.docker(["inspect", ...ids])) as Array<{
+            Id?: string; Name?: string; Image?: string; Config?: { Image?: string; Labels?: Record<string, string> };
+            State?: { Status?: string; ExitCode?: number; OOMKilled?: boolean; Error?: string; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string; Log?: Array<{ Start?: string; End?: string; ExitCode?: number }> } };
+            NetworkSettings?: { Ports?: Record<string, Array<{ HostIp?: string; HostPort?: string }> | null> };
+        }>;
+        for (const row of rows) {
+            if (row.Config?.Labels?.["com.docker.compose.project"] !== this.scope) continue;
+            const state = row.State;
+            const health = state?.Health;
+            const healthChecks = health?.Log?.slice(-3).map(check => ({ start: check.Start, end: check.End, exitCode: check.ExitCode }));
+            const ports = Object.fromEntries(Object.entries(row.NetworkSettings?.Ports ?? {}).map(([containerPort, bindings]) => [
+                containerPort,
+                (bindings ?? []).map(binding => ({ hostIp: binding.HostIp, hostPort: binding.HostPort })),
+            ]));
+            let architecture = "unavailable";
+            if (row.Image) {
+                try {
+                    const imageRows = JSON.parse(await this.docker(["image", "inspect", row.Image])) as Array<{ Os?: string; Architecture?: string }>;
+                    architecture = `${imageRows[0]?.Os ?? "unknown"}/${imageRows[0]?.Architecture ?? "unknown"}`;
+                } catch { /* Image inspection is best-effort diagnostic evidence. */ }
+            }
+            this.appendProgress(`Candidate container: ${JSON.stringify({
+                name: row.Name?.replace(/^\//, ""), image: row.Config?.Image, architecture,
+                status: state?.Status, exitCode: state?.ExitCode, oomKilled: state?.OOMKilled,
+                error: state?.Error ? safeRuntimeDiagnostic(state.Error, this.secrets) : undefined,
+                startedAt: state?.StartedAt, finishedAt: state?.FinishedAt,
+                health: health?.Status, healthChecks, ports,
+            })}`);
+            if (server === "apache" && !this.apacheValidationCaptured && row.Config?.Labels?.["com.docker.compose.service"] === "runtime" && state?.Status === "running")
+                await this.captureApacheConfigurationCheck();
+        }
+        const databaseIds = (await this.databaseCompose(["ps", "--all", "--quiet"], true)).trim().split(/\s+/).filter(Boolean);
+        if (databaseIds.length) {
+            const databaseRows = JSON.parse(await this.docker(["inspect", ...databaseIds])) as Array<{
+                Name?: string; Config?: { Labels?: Record<string, string> }; State?: { Status?: string; ExitCode?: number; OOMKilled?: boolean; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string } };
+            }>;
+            for (const row of databaseRows) if (row.Config?.Labels?.["com.docker.compose.project"] === `${this.scope}-database`)
+                this.appendProgress(`Candidate database state: ${JSON.stringify({ name: row.Name?.replace(/^\//, ""), status: row.State?.Status, exitCode: row.State?.ExitCode, oomKilled: row.State?.OOMKilled, startedAt: row.State?.StartedAt, finishedAt: row.State?.FinishedAt, health: row.State?.Health?.Status })}`);
+        }
+    }
+
+    private async captureApacheConfigurationCheck() {
+        this.apacheValidationCaptured = true;
+        const script = "if command -v apachectl >/dev/null 2>&1; then apachectl -t 2>&1; rc=$?; elif command -v httpd >/dev/null 2>&1; then httpd -t 2>&1; rc=$?; else echo 'Apache validation executable unavailable'; rc=127; fi; printf '\\nVHOSTRA_APACHE_VALIDATION_EXIT=%s\\n' \"$rc\"; exit 0";
+        const output = await this.compose(["exec", "-T", "runtime", "/bin/sh", "-lc", script], true).catch(() => "Apache configuration validation could not run in the candidate container.");
+        const safe = safeRuntimeDiagnostic(output, this.secrets).split(/\r?\n/).filter(Boolean).slice(-8).join(" | ").slice(0, 1200);
+        this.appendProgress(`Apache configuration validation: ${safe || "no validation output"}`);
     }
     private async availablePhpPackages() {
         const state = await this.getState();
@@ -3673,6 +3746,14 @@ function openLiteSpeedSiteConfig(
     return `phpIniOverride {\n  php_admin_flag log_errors on\n  php_admin_value error_log /var/log/vhostra/sites/${host.id}/error.log\n}\ndocRoot ${container}/\nerrorlog /var/log/vhostra/sites/${host.id}/error.log {\n  useServer 0\n  logLevel WARN\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\naccesslog /var/log/vhostra/sites/${host.id}/access.log {\n  useServer 0\n  rollingSize 5M\n  keepDays 7\n  compressArchive 1\n}\nindex {\n  indexFiles ${(host.indexFiles ?? ["index.php", "index.html"]).join(",")}\n}\nrewrite {\n  enable ${host.rewriteEnabled === false ? "0" : "1"}\n  autoLoadHtaccess ${host.rewriteEnabled === false ? "0" : "1"}\n${redirect}}\ncontext / {\n  allowBrowse 1\n  location $DOC_ROOT/\n  extraHeaders set X-Vhostra-Site ${host.id}\n}\naccessControl {\n  deny\n  allow *\n}\n`;
 }
 const httpsPortSuffix = (port: number) => port === 443 ? '' : `:${port}`;
+
+function safeRuntimeDiagnostic(value: string, secrets: Iterable<string> = []) {
+    return redactProgress(value, secrets)
+        .replace(/\/(?:Users|home)\/[^/\s:]+/g, "[user-home]")
+        .replace(/\/(?:private\/)?tmp\/[^\s:]+/g, "[temporary-path]")
+        .replace(/((?:DB_HOST|DB_DATABASE|DB_USERNAME|MYSQL_[A-Z_]+|VHOSTRA_[A-Z_]+)\s*=\s*)[^\s,;]+/gi, "$1[redacted]")
+        .slice(0, 1200);
+}
 
 function singleRuntimeComposeYaml(
     state: AppState,
