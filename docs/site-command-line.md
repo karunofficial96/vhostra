@@ -25,6 +25,33 @@ vhostra php --site example.test --version
 
 The `wp` command is accepted only when Vhostra detects WordPress core files in that Site's registered root. `php` and `composer` are available for registered Sites. Existing `vhostra php status`, `versions`, `select` and extension-management commands continue to manage Vhostra's selected PHP runtime.
 
+## PHP extension synchronization
+
+The selected PHP extension configuration is the desired state used to build Vhostra's immutable runtime image. An enabled optional extension is installed for both the selected web implementation and the matching Remi PHP CLI; a disabled extension remains installed but its INI module is disabled in both. XML is one package and must provide `dom`, `xml`, `xmlwriter`, `xmlreader`, and `SimpleXML` in both contexts.
+
+Install, enable, disable, and remove operations persist intent as a single runtime operation. Vhostra builds and starts an isolated candidate, checks the selected web PHP modules, then probes PHP through the same `/usr/local/bin/vhostra-site-cli` entrypoint and Remi INI scan directory used by fresh Site CLI containers. It promotes only after both sides and runtime health pass. On failure, the prior runtime is recovered and saved extension settings are restored. A request that already matches both contexts returns without rebuilding.
+
+The extension inventory reports requested state, package presence, web PHP availability, Site CLI availability, removability, and pending or failed reconciliation separately. It does not claim full availability when either applicable runtime is missing the module. Reverse RPM dependency checks prevent removal of a package required by the base runtime or another installed package; the PHP screen omits its Remove action and the command layer also rejects it. Site commands (`php`, `composer`, `wp`, or framework commands such as `php artisan`) use the immutable selected image and never install extension packages on invocation. Changing PHP version or web server regenerates the correct distribution-specific package set from saved intent; no LSPHP extension binary is copied into Remi PHP or vice versa. Runtime recreation and application upgrades use the same saved settings when regenerating the image.
+
+Composer itself runs under the Site's selected PHP runtime. Its version, the runtime's PHP version, installed PHP extensions, the project's declared platform requirements, and the dependency framework's compatibility are separate concerns. `composer check-platform-reqs` checks PHP and extension requirements for the installed dependency set; `composer check-platform-reqs --no-dev` checks production requirements. A successful command does not establish that every Laravel version or third-party package supports that PHP version, that dependency resolution has no security advisories, or that application behavior is compatible. Vhostra does not bypass Composer platform checks or security advisories. During the PHP 8.1 matrix test, Laravel 10 dependency resolution was blocked by current security advisories; a safe synthetic platform fixture was used instead.
+
+Native Linux ARM64 runtime checks passed for PHP 8.1, 8.2, 8.3, 8.4 and 8.5 with OpenLiteSpeed, Apache and Nginx. The detailed results and unverified platforms are in the [PHP extension compatibility matrix](php-extension-compatibility-matrix.md).
+
+The non-publishing Site CLI acceptance workflow passed on candidate commit
+`83dbf51b7e38d81625e1253d2bece7e8c182a341` (run
+[49159164204](https://github.com/karunofficial96/vhostra/actions/runs/49159164204)).
+It exercised PHP 8.4.28, Composer 2.11.3, WP-CLI 3.0.1, Laravel/Artisan, and
+PHP/web/combined runtime switches with an existing XML extension selection.
+The separate 15-combination matrix is the evidence for explicit fresh Site CLI
+XML module probes and Composer `check-platform-reqs` with and without dev
+requirements; those exact checks were not part of this acceptance job.
+
+### Existing installation upgrade
+
+Follow the [Vhostra 1.1.8 upgrade procedure](upgrade-v1.1.8.md). Existing installs must manually reconcile optional extensions that were installed only inside the old runtime container; Vhostra cannot reliably infer which such package changes reflected user intent. PHP/server/extension candidate changes require healthy MariaDB and fail before candidate creation when it is stopped or unavailable. See the [compatibility matrix](php-extension-compatibility-matrix.md) for actual lifecycle evidence and platform gaps.
+
+Candidate validation uses Vhostra's existing isolated runtime recovery workflow, including temporary copies/snapshots; allow additional disk space and time for a change. Runtime package availability may differ by architecture or repository. If a requested extension is not available for both selected PHP distributions on the current platform, validation fails safely and the existing runtime remains active. See [AlmaLinux runtime](almalinux-runtime.md) for the supported package base and platform notes.
+
 The package provides PATH integration through its existing platform installer. On macOS, install the command from **About → Command-line tool**. Linux packages install the launcher with the package; AppImage users can install its wrapper from About (the user's `~/.local/bin` must already be on `PATH`). Windows installers add the installed command directory to the current user's `PATH`; open a new terminal after installation. In a source checkout, build first and run `npm run cli -- <arguments>`.
 
 ## PHP CLI

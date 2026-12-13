@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile, rm, mkdir, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { VhostraStore } from '../dist-electron/store.js'
-import { DockerRuntimeController } from '../dist-electron/runtime.js'
+import { DockerRuntimeController, candidateDatabaseBlockReason } from '../dist-electron/runtime.js'
 const fixture = async task => {
  const profile=await mkdtemp(path.join(os.tmpdir(),'vhostra-db-contract-')); const store=new VhostraStore(profile,path.resolve('dist-welcome')); const state=await store.getState(); const runtime=new DockerRuntimeController(store.layout,()=>store.getState(),undefined,'vhostra-db-contract')
  try { await task({profile,store,state,runtime}) } finally { runtime.dispose();await rm(profile,{recursive:true,force:true}) }
@@ -60,6 +60,12 @@ test('independent database status distinguishes actual healthy/starting/unhealth
  assert.equal(runtime.failedServices.has('mariadb'),false)
  container.State={Running:false,Status:'exited',ExitCode:1};assert.equal(await runtime.databaseStatus(),'failed');container.State.ExitCode=0;assert.equal(await runtime.databaseStatus(),'stopped')
 }))
+test('candidate PHP/server changes require a healthy MariaDB before creating replacement artifacts',()=>{
+ assert.equal(candidateDatabaseBlockReason('running'),null)
+ assert.match(candidateDatabaseBlockReason('stopped'),/MariaDB is stopped.*consistent database snapshot.*Start MariaDB.*no runtime replacement was attempted/i)
+ for(const state of ['starting','unhealthy','failed','unavailable','not-created'])
+  assert.match(candidateDatabaseBlockReason(state),new RegExp(`MariaDB is ${state}.*healthy database.*no runtime replacement was attempted`,'i'))
+})
 test('local screenshot cache verifies Site identity and preserves external files on removal',()=>fixture(async({store})=>{
  const external=await mkdtemp(path.join(os.tmpdir(),'vhostra-preview-external-'))
  try { await writeFile(path.join(external,'sentinel'),'external');const state=await store.addSite({name:'preview',url:'http://preview.test',documentRoot:external});const site=state.sites.find(site=>!site.builtIn);await assert.rejects(store.saveScreenshot(site.id,'http://changed.test',Buffer.from('image'),'manual'),/changed/);await store.saveScreenshot(site.id,site.url,Buffer.from('image'),'manual');assert.equal((await store.readScreenshot(site.id)).data.toString(),'image');await store.removeSite(site.id);await assert.rejects(stat(path.join(store.layout.screenshots,`${site.id}.jpg`)),/ENOENT/);assert.equal(await readFile(path.join(external,'sentinel'),'utf8'),'external') }finally{await rm(external,{recursive:true,force:true})}

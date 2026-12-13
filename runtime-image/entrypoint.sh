@@ -114,18 +114,14 @@ sed -i '/; Vhostra PHP policy begin/,/; Vhostra PHP policy end/d' "$PHP_INI"
 # LiteSpeed scans php.d directly. Remove legacy duplicate directives and toggle
 # the exact package INI so disabled modules stay unloaded.
 sed -i '/; Vhostra OPcache module$/d' "$PHP_INI"
+. /usr/local/lib/vhostra/php-extension-state.sh
 configure_extension() {
   extension="$1"; enabled="$2"
-  dir="/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.d"
-  source="$(find "$dir" -maxdepth 1 -type f -name "*${extension}.ini" -print -quit)"
-  disabled="$(find "$dir" -maxdepth 1 -type f -name "*${extension}.ini.disabled" -print -quit)"
   sed -i "/; Vhostra extension ${extension}$/d" "$PHP_INI"
-  if [ "$enabled" = true ]; then
-    if [ -n "$disabled" ]; then mv "$disabled" "${disabled%.disabled}";
-    elif [ -z "$source" ]; then echo "Vhostra build error: selected LSPHP extension ${extension} is unavailable" >&2; exit 65; fi
-  elif [ -n "$source" ]; then mv "$source" "$source.disabled";
-  fi
+  vhostra_configure_extension_dir "/usr/local/lsws/lsphp${VHOSTRA_LSPHP_VERSION}/etc/php.d" "$extension" "$enabled"
+  vhostra_configure_extension_dir "/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.d" "$extension" "$enabled"
 }
+
 # Apply the persisted selection to every optional package included by the image,
 # not just the Redis/Memcached dependency extensions. Disabled selections are
 # installed for portability but deliberately left unloaded.
@@ -138,15 +134,7 @@ for extension in $(printf '%s' "$extensions" | tr ',' '\n' | sort -u); do
   [ "$extension" = memcached ] && [ "${VHOSTRA_MEMCACHED:-false}" = true ] && enabled=true
   case ",${VHOSTRA_PHP_DISABLED_EXTENSIONS:-}," in *",${extension},"*) enabled=false;; esac
   configure_extension "$extension" "$enabled"
-  # Remi PHP-FPM has a separate php.d scan directory; toggle it independently.
-  fpm_dir="/etc/opt/remi/php${VHOSTRA_LSPHP_VERSION}/php.d"
-  fpm_source="$(find "$fpm_dir" -maxdepth 1 -type f -name "*${extension}*.ini" -print -quit)"
-  fpm_disabled="$(find "$fpm_dir" -maxdepth 1 -type f -name "*${extension}*.ini.disabled" -print -quit)"
-  if [ "$enabled" = true ]; then
-    if [ -n "$fpm_disabled" ]; then mv "$fpm_disabled" "${fpm_disabled%.disabled}"; fi
-  elif [ -n "$fpm_source" ]; then
-    mv "$fpm_source" "$fpm_source.disabled"
-  fi
+
 done
 
 # Remi's package scan file is loaded after php.ini and sets opcache.enable=1.

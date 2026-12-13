@@ -1,5 +1,7 @@
 # Vhostra 1.1.7 — Docker Compose Compatibility Fix
 
+**Published:** 2026-12-09. This release is available at [GitHub Releases](https://github.com/karunofficial96/vhostra/releases/tag/v1.1.7).
+
 Vhostra 1.1.7 fixes a Docker Compose compatibility issue that could prevent the runtime from starting on macOS when the host supplementary group ID was emitted as a YAML number.
 
 ## Stability and compatibility
@@ -9,7 +11,7 @@ Vhostra 1.1.7 fixes a Docker Compose compatibility issue that could prevent the 
 - Report invalid Docker Compose configuration separately from an unavailable Docker daemon, with guidance to regenerate Vhostra's managed configuration.
 - Keep MariaDB Compose configuration and existing website, database, certificate, and file permission protections unchanged.
 
-## Verification
+## Published verification
 
 - The production build and all 210 automated tests passed.
 - Reproduced the original macOS host GID 20 decoding error and validated generated runtime and MariaDB Compose files with `docker compose config --quiet` for macOS, Linux, and Windows host identity settings.

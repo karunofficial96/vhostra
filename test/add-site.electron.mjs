@@ -10,6 +10,7 @@ import net from 'node:net'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+import { redactProgress } from '../dist-electron/progress.js'
 
 const { app, BrowserWindow } = createRequire(import.meta.url)('electron')
 
@@ -39,6 +40,32 @@ const dockerState = () => {
   if (!ids.length) return []
   return execFileSync('docker', ['inspect', '--format', '{{.Id}}\t{{.Name}}\t{{.State.Status}}\t{{.State.StartedAt}}', ...ids], { encoding: 'utf8', timeout: 15000 }).trim().split('\n').filter(Boolean).map(line => line.split('\t')).filter(([, name]) => !name.replace(/^\//, '').startsWith(`${scope}-`)).sort(([a], [b]) => a.localeCompare(b))
 }
+const scopedDockerDiagnostics = () => {
+  const ids = execFileSync('docker', ['ps', '-aq'], { encoding: 'utf8', timeout: 15000 }).trim().split('\n').filter(Boolean)
+  if (!ids.length) return []
+  const rows = JSON.parse(execFileSync('docker', ['inspect', ...ids], { encoding: 'utf8', timeout: 15000 }))
+  return rows.filter(row => {
+    const project = row.Config?.Labels?.['com.docker.compose.project'] || ''
+    return project === scope || project === `${scope}-database` || project.startsWith(`${scope}-candidate-`)
+  }).map(row => ({
+    project: row.Config?.Labels?.['com.docker.compose.project'],
+    service: row.Config?.Labels?.['com.docker.compose.service'],
+    image: row.Config?.Image,
+    status: row.State?.Status,
+    exitCode: row.State?.ExitCode,
+    oomKilled: row.State?.OOMKilled,
+    startedAt: row.State?.StartedAt,
+    finishedAt: row.State?.FinishedAt,
+    health: row.State?.Health?.Status,
+    ports: row.NetworkSettings?.Ports,
+  }))
+}
+const safeHarnessDiagnostic = value => redactProgress(String(value ?? ''))
+  .replaceAll(profile, '[isolated-profile]')
+  .replaceAll(projects, '[isolated-sites]')
+  .replace(/\/(?:Users|home)\/[^/\s:]+/g, '[user-home]')
+  .replace(/\/(?:private\/)?tmp\/[^\s:]+/g, '[temporary-path]')
+  .slice(0, 2000)
 const fetchSite = (port, hostname, scheme = 'http') => new Promise((resolve, reject) => {
   const transport = scheme === 'https' ? https : http
   const request = transport.get({ hostname: '127.0.0.1', port, path: '/', headers: { Host: hostname }, ...(scheme === 'https' ? { rejectUnauthorized: false } : {}) }, response => {
@@ -50,6 +77,9 @@ const fetchSite = (port, hostname, scheme = 'http') => new Promise((resolve, rej
 
 let initialContainers = []
 let store, runtime, mainWindow, browserWindow, passed = false
+let runtimeUnsubscribe = () => {}
+let progressId, progressTotal = 0
+const runtimeDiagnosticLines = []
 app.on('will-finish-launching', () => progress('Electron will finish launching'))
 app.on('ready', () => progress('Electron ready event'))
 process.on('unhandledRejection', error => { console.error('[gui-e2e] unhandled rejection', error); app.exit(1) })
@@ -108,6 +138,18 @@ app.whenReady().then(async () => {
     for (let attempt = 0; attempt < 200 && !applicationSession().window; attempt++) await sleep(50)
     mainWindow = applicationSession().window
     runtime = applicationSession().runtime
+    runtimeUnsubscribe = runtime.subscribe(() => {
+      const progressSnapshot = runtime.current().progress
+      if (!progressSnapshot) return
+      if (progressId !== progressSnapshot.id) { progressId = progressSnapshot.id; progressTotal = 0 }
+      const newCount = Math.max(0, progressSnapshot.total - progressTotal)
+      const lines = progressSnapshot.lines.slice(Math.max(0, progressSnapshot.lines.length - newCount))
+      progressTotal = progressSnapshot.total
+      for (const line of lines) if (/candidate|apache|health|maria(?:db)?|compose|rollback|replacement|localhost/i.test(line)) {
+        runtimeDiagnosticLines.push(safeHarnessDiagnostic(line))
+        if (runtimeDiagnosticLines.length > 240) runtimeDiagnosticLines.shift()
+      }
+    })
     assert.ok(mainWindow, 'Vhostra Electron window opened in the isolated profile')
     progress('Vhostra window ready')
     Object.defineProperty(applicationSession().hosts, 'hostsPath', { value: fixtureHosts, configurable: true })
@@ -324,11 +366,21 @@ app.whenReady().then(async () => {
     console.log('PASS real Electron Add/Edit/Remove/Repair UI refresh, Dashboard count, HTTPS enable/disable/renewal status, isolated Docker runtime, three web servers, HTTP/HTTPS, static/PHP fixtures, duplicate/invalid rejection, and retryable failure.')
     passed = true
   } catch (error) {
-    console.error(error)
+    console.error(`[gui-e2e] Acceptance failure: ${safeHarnessDiagnostic(error?.stack || error?.message || error)}`)
+    if (runtime) {
+      const current = runtime.current()
+      const state = await store?.getState().catch(() => null)
+      console.error(`[gui-e2e] Runtime rollback state: ${JSON.stringify({ runtimeState: current.state, runtimeMessage: safeHarnessDiagnostic(current.message), services: current.services, selectedWebServer: state?.settings?.selectedWebServer, selectedPhpVersion: state?.settings?.selectedPhpVersion })}`)
+      try { console.error(`[gui-e2e] Scoped Docker status before cleanup: ${JSON.stringify(scopedDockerDiagnostics())}`) }
+      catch { console.error('[gui-e2e] Scoped Docker status before cleanup: inspection unavailable') }
+      const evidence = runtimeDiagnosticLines.slice(-180)
+      console.error(`[gui-e2e] Redacted candidate/startup progress before cleanup (${evidence.length} lines):\n${evidence.join('\n') || 'No matching progress events were observed.'}`)
+    }
   } finally {
     clearTimeout(deadline)
     browserWindow?.destroy()
     if (runtime) {
+      runtimeUnsubscribe()
       try { await withTimeout('disposable Docker cleanup', runtime.resetRuntime(false), 30000) } catch (error) { console.error('Disposable Add Site Docker cleanup failed:', error); passed = false }
       try { runtime.dispose() } catch (error) { console.error('Disposable runtime disposal failed:', error); passed = false }
     }

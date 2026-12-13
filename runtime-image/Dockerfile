@@ -83,6 +83,39 @@ RUN test -n "$LSPHP_VERSION" && case "$LSPHP_VERSION" in 81|82|83|84|85) ;; *) e
  && dnf clean all \
  && rm -rf /var/cache/dnf/* /var/cache/libdnf5/* /var/tmp/*
 
+# Record packages required by other installed RPMs. These must not be offered
+# for removal while the base runtime or another selected package depends on them.
+RUN set -eu; \
+    : > /usr/local/share/vhostra-php-protected; \
+    for extension in $(cat /usr/local/share/vhostra-php-catalog); do \
+      case "$extension" in \
+        zip) lsphp_package="lsphp${LSPHP_VERSION}-zip"; fpm_package="php${LSPHP_VERSION}-php-pecl-zip" ;; \
+        apcu|imagick|imap|memcached|msgpack) lsphp_package="lsphp${LSPHP_VERSION}-pecl-${extension}"; fpm_package="php${LSPHP_VERSION}-php-pecl-${extension}" ;; \
+        redis) lsphp_package="lsphp${LSPHP_VERSION}-pecl-redis"; fpm_package="php${LSPHP_VERSION}-php-pecl-redis6" ;; \
+        *) lsphp_package="lsphp${LSPHP_VERSION}-${extension}"; fpm_package="php${LSPHP_VERSION}-php-${extension}" ;; \
+      esac; \
+      protected=false; \
+      for package in "$lsphp_package" "$fpm_package"; do \
+        if rpm -q --quiet "$package"; then \
+          dependents="$(rpm -q --whatrequires --qf '%{NAME}\n' "$package" 2>/dev/null | grep -Ev "^${package}$|^no package requires " || true)"; \
+          if [ -n "$dependents" ]; then protected=true; break; fi; \
+        fi; \
+      done; \
+      [ "$protected" = false ] || printf '%s\n' "$extension" >> /usr/local/share/vhostra-php-protected; \
+    done
+
+# Keep packages installed while baking disabled extension state into the
+# immutable image. The fresh Site CLI container does not run the web entrypoint.
+COPY php-extension-state.sh /usr/local/lib/vhostra/php-extension-state.sh
+ARG LSPHP_DISABLED_EXTENSIONS=""
+RUN set -eu; . /usr/local/lib/vhostra/php-extension-state.sh; \
+    for extension in $(printf '%s' "$LSPHP_DISABLED_EXTENSIONS" | tr ',' ' '); do \
+      case "$extension" in '' ) continue ;; *[!a-z0-9-]* ) echo "Invalid disabled Vhostra PHP extension: $extension" >&2; exit 66 ;; esac; \
+      for dir in "/usr/local/lsws/lsphp${LSPHP_VERSION}/etc/php.d" "/etc/opt/remi/php${LSPHP_VERSION}/php.d"; do \
+        vhostra_configure_extension_dir "$dir" "$extension" false; \
+      done; \
+    done
+
 RUN curl -fsSL --retry 3 -o /tmp/phpmyadmin.tar.gz https://files.phpmyadmin.net/phpMyAdmin/5.2.2/phpMyAdmin-5.2.2-all-languages.tar.gz \
  && mkdir -p /usr/share/phpmyadmin \
  && tar -xzf /tmp/phpmyadmin.tar.gz --strip-components=1 -C /usr/share/phpmyadmin \

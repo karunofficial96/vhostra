@@ -312,9 +312,7 @@ try {
   else if (subject === 'php' && action === 'extensions' && process.argv[4] === 'list') { await runtime.refresh(); print(await runtime.listPhpExtensions()) }
   else if (subject === 'php' && action === 'extension' && ['install', 'enable', 'disable', 'remove'].includes(process.argv[4]) && process.argv[5]) {
     await runtime.refresh(); const operation = process.argv[4]; const extension = process.argv[5]
-    const result = await runtime.managePhpExtension(extension, operation)
-    const current = await store.getState(); const enabled = operation === 'install' || operation === 'enable'
-    await store.saveSettings({ ...current.settings, php: { ...current.settings.php, extensions: enabled ? [...new Set([...current.settings.php.extensions, extension])] : current.settings.php.extensions.filter(value => value !== extension), disabledExtensions: operation === 'disable' ? [...new Set([...current.settings.php.disabledExtensions, extension])] : current.settings.php.disabledExtensions.filter(value => value !== extension) } })
+    const result = await runtime.managePhpExtension(extension, operation, settings => store.saveSettings(settings))
     print(result)
   } else if (subject === 'opcache' && ['status', 'enable', 'disable'].includes(action)) {
     if (action === 'status') { await runtime.refresh(); print((await runtime.listPhpExtensions()).find(extension => extension.id === 'opcache') ?? { status: 'unavailable' }) }
