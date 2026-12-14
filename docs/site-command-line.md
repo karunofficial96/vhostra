@@ -46,16 +46,16 @@ The separate 15-combination matrix is the evidence for explicit fresh Site CLI
 XML module probes and Composer `check-platform-reqs` with and without dev
 requirements; those exact checks were not part of this acceptance job.
 
-The updated 1.1.9 candidate Site CLI acceptance passed on commit
+The Vhostra 1.1.9 Site CLI acceptance passed on commit
 `23174c84f8ae833c1cfa4327073ca6b28a90db3e` ([workflow run
 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)).
 The packaging workflow also passed on that commit with a blank tag and
 `publish=false` (run
 [49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731));
 all ten installer artifacts and their checksums are recorded in the
-[1.1.9 candidate release notes](release-notes-v1.1.9.md).
+[1.1.9 release notes](release-notes-v1.1.9.md).
 
-The 1.1.9 maintenance candidate was additionally tested in disposable native
+Vhostra 1.1.9 was additionally tested in disposable native
 Linux ARM64 OpenLiteSpeed runtimes for PHP 8.1–8.5. Each Site CLI reported
 Composer 2.11.4, completed a Composer package installation using ZIP archives,
 and passed platform checks. The PHP 8.4 fixture also verified ZIP extraction,
@@ -69,7 +69,7 @@ still applies.
 
 ### Existing installation upgrade
 
-Follow the [Vhostra 1.1.8 upgrade procedure](upgrade-v1.1.8.md) or, after release, the [1.1.9 upgrade guide](upgrade-v1.1.9.md). For Laravel Composer work, `zip` and `mbstring` are optional managed PHP extensions and may need to be selected; neither Composer platform requirements nor security checks should be bypassed. Existing installs must manually reconcile optional extensions that were installed only inside the old runtime container; Vhostra cannot reliably infer which such package changes reflected user intent. PHP/server/extension candidate changes require healthy MariaDB and fail before candidate creation when it is stopped or unavailable. See the [compatibility matrix](php-extension-compatibility-matrix.md) for actual lifecycle evidence and platform gaps.
+Follow the [Vhostra 1.1.8 upgrade procedure](upgrade-v1.1.8.md) or the [1.1.9 upgrade guide](upgrade-v1.1.9.md). For Laravel Composer work, `zip` and `mbstring` are optional managed PHP extensions and may need to be selected; neither Composer platform requirements nor security checks should be bypassed. Existing installs must manually reconcile optional extensions that were installed only inside the old runtime container; Vhostra cannot reliably infer which such package changes reflected user intent. PHP/server/extension candidate changes require healthy MariaDB and fail before candidate creation when it is stopped or unavailable. See the [compatibility matrix](php-extension-compatibility-matrix.md) for actual lifecycle evidence and platform gaps.
 
 Candidate validation uses Vhostra's existing isolated runtime recovery workflow, including temporary copies/snapshots; allow additional disk space and time for a change. Runtime package availability may differ by architecture or repository. If a requested extension is not available for both selected PHP distributions on the current platform, validation fails safely and the existing runtime remains active. See [AlmaLinux runtime](almalinux-runtime.md) for the supported package base and platform notes.
 

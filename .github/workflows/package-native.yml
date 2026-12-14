@@ -474,4 +474,4 @@ jobs:
         run: |
           notes="docs/release-notes-$RELEASE_TAG.md"
           test -s "$notes"
-          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v}" --notes-file "$notes"
+          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "Vhostra ${RELEASE_TAG#v} — Composer security and Site CLI reliability" --notes-file "$notes"

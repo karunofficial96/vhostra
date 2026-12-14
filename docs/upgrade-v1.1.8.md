@@ -8,9 +8,9 @@ The release assets and checksums are recorded in [the v1.1.8 release notes](rele
 signed and unnotarized. Native runtime acceptance across all operating systems
 and architectures is incomplete.
 
-For the proposed Composer and Site CLI maintenance correction, see the
-[unpublished 1.1.9 upgrade guide](upgrade-v1.1.9.md). Do not use a candidate
-installer before the official 1.1.9 release is approved and published.
+For the Composer and Site CLI maintenance update, see the
+[Vhostra 1.1.9 upgrade guide](upgrade-v1.1.9.md). Download the installer only
+from the official release and verify it against that release’s `SHA256SUMS`.
 
 ### Composer and extension prerequisites
 

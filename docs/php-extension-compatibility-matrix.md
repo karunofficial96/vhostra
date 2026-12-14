@@ -212,7 +212,7 @@ release.
 
 ## Composer and CLI maintenance verification for 1.1.9
 
-After the original matrix, the focused 1.1.9 candidate verification ran on
+After the original matrix, the focused 1.1.9 verification ran on
 native Linux ARM64 with OpenLiteSpeed for PHP 8.1, 8.2, 8.3, 8.4 and 8.5. All
 five fresh Site CLI environments reported Composer 2.11.4, completed Composer
 package installation and platform checks, and showed web/Site CLI ZIP and
@@ -238,4 +238,4 @@ This is native ARM64 Docker evidence for OpenLiteSpeed and does not establish
 native x86_64, macOS or Windows runtime acceptance. The complete original
 15-combination PHP/server matrix was not repeated.
 
-Automated fixture: `test/php-extension-compatibility.mjs`. The focused 1.1.9 matrix passed locally on 2026-12-14. The final candidate also passed the blank-tag package workflow ([run 49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731)) and isolated Site CLI acceptance ([run 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)); see the [candidate release notes](release-notes-v1.1.9.md) for artifact hashes and sizes.
+Automated fixture: `test/php-extension-compatibility.mjs`. The focused 1.1.9 matrix passed locally on 2026-12-14. The release candidate also passed the blank-tag package workflow ([run 49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731)) and isolated Site CLI acceptance ([run 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)); see the [v1.1.9 release notes](release-notes-v1.1.9.md) for the published verification summary.

@@ -1,6 +1,6 @@
 # Install Vhostra
 
-These instructions describe the latest published **v1.1.8** release. Version 1.1.9 is prepared for approval and is not yet available to install. Download the package for your operating system and CPU from the [official GitHub Releases page](https://github.com/karunofficial96/vhostra/releases). Compare its SHA-256 hash with the release's `SHA256SUMS` file before opening it. A checksum match checks the downloaded bytes against the published file; it does not independently prove that the software is safe.
+These instructions describe the latest published **v1.1.9** release. Download the package for your operating system and CPU from the [official GitHub Releases page](https://github.com/karunofficial96/vhostra/releases). Compare its SHA-256 hash with the release's `SHA256SUMS` file before opening it. A checksum match checks the downloaded bytes against the published file; it does not independently prove that the software is safe.
 
 Vhostra keeps settings and managed data in your user profile. Replacing or uninstalling the application does not call for deleting Sites, document roots, databases, certificates, backups, or Docker data. Docker Desktop or a compatible Docker Engine with Compose is a separate prerequisite for starting Vhostra services; Vhostra does not install it for you.
 
