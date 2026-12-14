@@ -75,7 +75,7 @@ try {
     optionalServices: process.env.VHOSTRA_MATRIX_OPTIONAL_SERVICES === '1'
       ? { ...initial.settings.optionalServices, redis: true, memcached: true }
       : initial.settings.optionalServices,
-    php: { ...initial.settings.php, extensions: skipMutations ? ['xml', 'zip'] : [], disabledExtensions: [] },
+    php: { ...initial.settings.php, extensions: skipMutations ? ['xml', 'zip', 'mbstring'] : [], disabledExtensions: [] },
   })
   await runtime.start()
 
@@ -95,10 +95,24 @@ try {
     const php = await runtime.runSiteCommand(siteId, 'php -r \'echo PHP_VERSION;\'')
     assert.equal(php.exitCode, 0, php.stdout + php.stderr)
     assert.match(php.stdout, new RegExp(`^${currentPhp.replace('.', '\\.')}\\.`))
+    const composerVersion = await runtime.runSiteCommand(siteId, 'composer --version')
+    assert.equal(composerVersion.exitCode, 0, composerVersion.stdout + composerVersion.stderr)
+    assert.match(composerVersion.stdout, /Composer version 2\.11\.4/)
     let extInventory = await runtime.listPhpExtensions()
     assert.ok(extInventory.length > 20, `PHP ${currentPhp} extension inventory is available`)
     const xmlBefore = extInventory.find(extension => extension.id === 'xml')
     assert.ok(xmlBefore, `XML inventory exists for PHP ${currentPhp}`)
+    if (skipMutations) {
+      for (const id of ['zip', 'mbstring']) await expectState(id, { requested: true, installed: true, webEnabled: true, cliEnabled: true, pending: false })
+    }
+    if (skipMutations && currentPhp === '8.4') {
+      const capabilities = await runtime.runSiteCommand(siteId, `php -r 'echo json_encode([extension_loaded("zip"), extension_loaded("mbstring"), mb_strtolower("ÄBC")]);'`)
+      assert.equal(capabilities.exitCode, 0, capabilities.stdout + capabilities.stderr)
+      assert.deepEqual(JSON.parse(capabilities.stdout), [true, true, 'äbc'])
+      const extraction = await runtime.runSiteCommand(siteId, `php -r 'mkdir("/workspace/extracted", 0777, true); $z=new ZipArchive(); $z->open("/workspace/fixture.zip", ZipArchive::CREATE|ZipArchive::OVERWRITE); $z->addFromString("payload.txt", "archive-ok"); $z->close(); $z->open("/workspace/fixture.zip"); $z->extractTo("/workspace/extracted"); $z->close(); echo file_get_contents("/workspace/extracted/payload.txt");'`)
+      assert.equal(extraction.exitCode, 0, extraction.stdout + extraction.stderr)
+      assert.equal(extraction.stdout, 'archive-ok', 'ZipArchive creates and extracts a real archive in the Site CLI container')
+    }
     console.log(`PHP ${currentPhp} catalog: ${extInventory.filter(extension => extension.category === 'available').length} installable extensions; XML removable=${xmlBefore.removable}.`)
     const representative = new Set(['gd', 'intl', 'mbstring', 'zip', 'bcmath', 'soap', 'apcu', 'imagick'])
     console.log(`PHP ${currentPhp} representative catalog: ${extInventory.filter(extension => representative.has(extension.id)).map(extension => `${extension.id}[${extension.category}; removable=${extension.removable}; web=${extension.webEnabled}; cli=${extension.cliEnabled}]`).join(', ') || '(none)'}.`)
@@ -187,15 +201,23 @@ try {
       require: { php: '>=8.1', 'ext-xmlreader': '*' },
     }, null, 2))
     const productionRequirements = { php: '>=8.1 <9.0', 'ext-dom': '*', 'ext-xml': '*', 'ext-xmlwriter': '*' }
+    if (skipMutations) {
+      productionRequirements['ext-zip'] = '*'
+      productionRequirements['ext-mbstring'] = '*'
+    }
     if (laravelConstraint) productionRequirements['laravel/framework'] = laravelConstraint
     await writeFile(path.join(siteRoot, 'composer.json'), JSON.stringify({
       name: 'vhostra/php-runtime-fixture',
       repositories: [{ type: 'path', url: 'dev-platform-fixture', options: { symlink: true } }],
       require: productionRequirements,
-      'require-dev': { 'vhostra/dev-platform-fixture': '*' },
+      'require-dev': { 'vhostra/dev-platform-fixture': '*', ...(skipMutations && currentPhp === '8.4' ? { 'phpunit/phpunit': '^11.0' } : {}) },
       autoload: { 'psr-4': { 'App\\': 'app/' } },
     }, null, 2))
     await writeFile(path.join(siteRoot, 'routes/web.php'), '<?php\n')
+    if (skipMutations && currentPhp === '8.4') {
+      await mkdir(path.join(siteRoot, 'tests'), { recursive: true })
+      await writeFile(path.join(siteRoot, 'tests/SmokeTest.php'), `<?php\nuse PHPUnit\\Framework\\TestCase;\nfinal class SmokeTest extends TestCase { public function testRuntimeExtensions(): void { self::assertSame('äbc', mb_strtolower('ÄBC')); self::assertTrue(class_exists(ZipArchive::class)); } }\n`)
+    }
     if (laravelConstraint === null) {
       await writeFile(path.join(siteRoot, 'artisan'), `#!/usr/bin/env php\n<?php\necho "Synthetic Artisan fixture PHP ".PHP_VERSION."\\n";\n`)
     } else {
@@ -211,6 +233,19 @@ try {
     assert.match(platformFull.stdout, /ext-xmlwriter.*success/i)
     const platformProd = await runtime.runSiteCommand(siteId, 'composer check-platform-reqs --no-dev')
     assert.equal(platformProd.exitCode, 0, platformProd.stdout + platformProd.stderr)
+    if (skipMutations && currentPhp === '8.4') {
+      const phpunit = await runtime.runSiteCommand(siteId, 'vendor/bin/phpunit tests/SmokeTest.php')
+      assert.equal(phpunit.exitCode, 0, phpunit.stdout + phpunit.stderr)
+      assert.match(phpunit.stdout, /OK \(1 test, 2 assertions\)/)
+      const cacheSpace = await runtime.runSiteCommand(siteId, `php -r 'mkdir("/tmp/home/.cache/composer", 0777, true); echo json_encode([disk_free_space("/tmp/home/.cache/composer"), disk_total_space("/tmp")]);'`)
+      assert.equal(cacheSpace.exitCode, 0, cacheSpace.stdout + cacheSpace.stderr)
+      const [cacheFree, tmpTotal] = JSON.parse(cacheSpace.stdout)
+      assert.ok(tmpTotal >= 500 * 1024 * 1024, `Site CLI tmpfs has >=500 MiB (actual ${tmpTotal})`)
+      assert.ok(cacheFree >= 100 * 1024 * 1024, `Composer cache has >=100 MiB available (actual ${cacheFree})`)
+      const tmpMount = await runtime.runSiteCommand(siteId, `grep ' /tmp tmpfs ' /proc/mounts`)
+      assert.equal(tmpMount.exitCode, 0, tmpMount.stdout + tmpMount.stderr)
+      assert.match(tmpMount.stdout, /rw,nosuid,nodev,noexec/)
+    }
     const artisan = await runtime.runSiteCommand(siteId, 'php artisan --version')
     assert.equal(artisan.exitCode, 0, artisan.stdout + artisan.stderr)
     assert.match(artisan.stdout, laravelConstraint ? /Laravel Framework|Laravel/i : /Synthetic Artisan fixture PHP/)
@@ -238,9 +273,15 @@ try {
 
     // Exercise persistent runtime settings across a stop/start on every version.
     await runtime.stop()
-    await runtime.start(false)
+    await runtime.start()
     await expectState('xml', { requested: true, installed: true, webEnabled: true, cliEnabled: true, pending: false })
     assert.deepEqual(await modules(siteId), xmlExpected)
+    if (skipMutations && currentPhp === '8.4') {
+      for (const id of ['zip', 'mbstring']) await expectState(id, { requested: true, installed: true, webEnabled: true, cliEnabled: true, pending: false })
+      const persisted = await runtime.runSiteCommand(siteId, `php -r 'echo json_encode([extension_loaded("zip"), extension_loaded("mbstring")]);'`)
+      assert.equal(persisted.exitCode, 0, persisted.stdout + persisted.stderr)
+      assert.deepEqual(JSON.parse(persisted.stdout), [true, true], 'selected ZIP and mbstring persist through runtime restart')
+    }
 
     // Full container recreation is checked on the priority GoMarket version.
     if (!skipMutations && currentPhp === '8.4') {

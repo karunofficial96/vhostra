@@ -1,21 +1,37 @@
 # Vhostra 1.1.8 existing-installation upgrade procedure
 
-This is a preparation checklist, not authorization to upgrade an installation.
-Vhostra 1.1.8 is prepared for approval and is not published. Do not install it
-until its release is approved and the official release artifacts and checksums
-are available.
-
-The unpublished candidate at commit
-`83dbf51b7e38d81625e1253d2bece7e8c182a341` passed non-publishing packaging
-workflow run [49156714832](https://github.com/karunofficial96/vhostra/actions/runs/49156714832)
-and Site CLI acceptance run
-[49159164204](https://github.com/karunofficial96/vhostra/actions/runs/49159164204).
-The ten candidate installers and their independently verified SHA-256 values
-are recorded in [the v1.1.8 release notes](release-notes-v1.1.8.md). Do not use
-these candidate artifacts as a substitute for the checksums published with an
-approved release. Windows packages are unsigned; macOS packages are ad hoc
+Vhostra 1.1.8 is published and installed on the local development machine.
+This procedure is guidance for a controlled upgrade of an existing installation;
+it does not authorize or perform an upgrade. Obtain installers and checksums
+from the official [Vhostra 1.1.8 GitHub release](https://github.com/karunofficial96/vhostra/releases/tag/v1.1.8).
+The release assets and checksums are recorded in [the v1.1.8 release notes](release-notes-v1.1.8.md). Windows packages are unsigned; macOS packages are ad hoc
 signed and unnotarized. Native runtime acceptance across all operating systems
 and architectures is incomplete.
+
+For the Composer and Site CLI maintenance update, see the
+[Vhostra 1.1.9 upgrade guide](upgrade-v1.1.9.md). Download the installer only
+from the official release and verify it against that release’s `SHA256SUMS`.
+
+### Composer and extension prerequisites
+
+The published 1.1.8 runtime bundles Composer 2.11.3. Composer 2.11.4 fixes
+the subsequently published GHSA-9hpw-685q-356f; this bundled tool update is a
+Vhostra runtime-image correction and is not available through `composer
+self-update` because the Phar is immutable. Do not bypass Composer security
+or platform checks while awaiting an updated Vhostra image.
+
+The managed PHP extension catalog supports both `zip` and `mbstring` for
+PHP 8.4. Select/install both through Vhostra before running a Laravel Composer
+install or update. ZIP supplies Composer's PHP archive extractor; the 1.1.8
+image does not include standalone `unzip` or `7z`. The verification-key warning
+concerns Composer self-update trust keys in the ephemeral Site CLI home; it
+does not invalidate the checksum-verified bundled Phar, and self-update is not
+a supported way to upgrade Vhostra's Composer.
+
+Site CLI containers provide a bounded writable `/tmp` for Composer's cache and
+temporary extraction files. The 1.1.8 runner's 96 MiB tmpfs can trigger
+Composer's less-than-100-MiB warning; this is a runner sizing issue, not host
+disk or inode exhaustion.
 
 ## Before replacing the application
 
@@ -70,7 +86,8 @@ and architectures is incomplete.
    only inside the old container. Wait for each candidate reconciliation to
    complete and confirm the inventory reports both web and Site CLI module
    availability. The XML package group supplies DOM, XML, XMLWriter, XMLReader
-   and SimpleXML. Do not copy PHP extension binaries between distributions or
+   and SimpleXML. For Laravel Composer operations, also select `zip` and
+   `mbstring`. Do not copy PHP extension binaries between distributions or
    bypass Composer platform checks.
 5. Verify the selected PHP version, web server, enabled extension list, and
    MariaDB/optional-service health. Open representative registered Sites and

@@ -138,6 +138,32 @@ test('PHP extension removal is blocked when an installed runtime package depends
   } finally { runtime.dispose() }
 })
 
+test('loaded PHP modules count as installed even when RPM inventory omits package names', async () => {
+  const http = await import('node:http')
+  const server = http.createServer((request, response) => {
+    response.writeHead(200)
+    response.end(request.url === '/vhostra-extension-state.php' ? JSON.stringify(['apcu', 'dom', 'xml', 'xmlwriter', 'xmlreader', 'SimpleXML', 'libxml']) : '')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const state = { settings: { selectedPhpVersion: '8.4', ports: { http: server.address().port }, php: { extensions: ['apcu', 'xml'], disabledExtensions: [], opcacheEnabled: true }, optionalServices: { redis: false, memcached: false } } }
+  const runtime = new DockerRuntimeController({ runtime: { apache: '/nonexistent/runtime/apache' } }, async () => state)
+  runtime.snapshot = { state: 'running', message: 'running', services: ['runtime'], updatedAt: '' }
+  runtime.availablePhpPackages = async () => ['apcu', 'xml']
+  runtime.installedPhpPackages = async () => []
+  runtime.installedCliPhpPackages = async () => []
+  runtime.probeSiteCliExtensions = async () => ['apcu', 'dom', 'xml', 'xmlwriter', 'xmlreader', 'SimpleXML', 'libxml']
+  try {
+    const catalog = await runtime.listPhpExtensions()
+    for (const id of ['apcu', 'dom', 'xml', 'xmlwriter', 'xmlreader', 'simplexml']) {
+      const row = catalog.find(item => item.id === id)
+      assert.equal(row?.webInstalled, true, `${id} web module is effective installation evidence`)
+      assert.equal(row?.cliInstalled, true, `${id} Site CLI module is effective installation evidence`)
+      assert.equal(row?.installed, true, `${id} is not reported unavailable when loaded in both SAPIs`)
+      assert.equal(row?.enabled, true)
+    }
+  } finally { runtime.dispose(); await new Promise(resolve => server.close(resolve)) }
+})
+
 test('the XML package candidate requires every bundled DOM/XML module in Site CLI', async () => {
   const runtime = new DockerRuntimeController({ runtime: { apache: '/nonexistent/runtime/apache' } }, async () => ({}))
   runtime.imageName = 'vhostra-runtime:build-000000000000000000000000'

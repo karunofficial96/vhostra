@@ -1,9 +1,8 @@
 # Vhostra 1.1.8 — PHP extension synchronization
 
-**Prepared for release approval; not published.** Package and lockfile metadata
-are set to 1.1.8. GitHub confirms that 1.1.7 was published on 2026-12-09. No
-1.1.8 tag or release has been created. Candidate package artifacts were built
-and verified by a non-publishing workflow and remain workflow artifacts.
+**Published release.** Vhostra 1.1.8 is available from the official GitHub
+releases page. Its release workflow and published assets supersede the earlier
+non-publishing candidate artifacts described in the verification history.
 
 ## PHP extension synchronization
 

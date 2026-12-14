@@ -245,7 +245,7 @@ export class DockerRuntimeController {
             '--label', managedLabel, '--label', 'com.vhostra.purpose=site-cli',
             '--cpus', '2', '--memory', '1g', '--pids-limit', '128',
             '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL',
-            '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,size=96m',
+            '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=512m',
             '--entrypoint', '/usr/local/bin/vhostra-site-cli', image, '/bin/sh', '-c', 'while :; do sleep 60; done',
         ]);
         if (!run.trim()) throw new Error('The isolated Site command container could not start.');
@@ -1246,8 +1246,8 @@ export class DockerRuntimeController {
             const dependency = (id === "redis" && state.settings.optionalServices.redis) || (id === "memcached" && state.settings.optionalServices.memcached);
             const dependencyManaged = id === "redis" || id === "memcached";
             const isRequired = required.has(id);
-            const webInstalled = webInstalledSet.has(id) || webEnabled && !available.includes(id);
-            const cliInstalled = cliInstalledSet.has(id) || cliEnabled && !available.includes(id);
+            const webInstalled = webInstalledSet.has(id) || webEnabled;
+            const cliInstalled = cliInstalledSet.has(id) || cliEnabled;
             const installed = webInstalled && cliInstalled;
             const requested = selected.has(id) || disabled.has(id);
             const requestedEnabled = id === "opcache" ? state.settings.php.opcacheEnabled : selected.has(id) || (id === "redis" && state.settings.optionalServices.redis) || (id === "memcached" && state.settings.optionalServices.memcached);

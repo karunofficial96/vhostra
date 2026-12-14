@@ -116,7 +116,7 @@ operating-system protections to make a local certificate appear trusted.
 
 ## Framework tooling status
 
-The runtime includes selectable PHP CLI packages, Composer 2.11.3 and WP-CLI
+The 1.1.9 runtime includes selectable PHP CLI packages, Composer 2.11.4 and WP-CLI
 3.0.1. Composer is pinned to the official SHA-256 published for its PHAR;
 WP-CLI is verified against its release signature and pinned maintainer-key
 fingerprint. `wp`, `composer` and PHP use the Site's selected PHP version.

@@ -9,14 +9,9 @@ Linux ARM64 with Docker's normal sandboxing and package-signature checks. Each
 matrix process used an isolated temporary configuration root and unique ports;
 the containers, networks, and test images were removed after each run.
 
-The test runs were completed before release-version metadata was advanced; the
-release-preparation working tree now has package and lockfile version 1.1.8.
-The local clone has tags through
-v1.1.6, but the configured GitHub remote has tag `v1.1.7`, and GitHub's release
-API confirms that **Vhostra 1.1.7 was published on 2026-12-09**. The PHP
-extension synchronization work in this working tree is unreleased; its next
-patch version is **1.1.8**. It is prepared for review only; no tag or release
-has been created or updated.
+The original matrix supported the published Vhostra 1.1.8 release. The focused
+Composer/runtime maintenance changes are being prepared as Vhostra 1.1.9 and
+remain unreleased until approval and workflow verification.
 
 The relevant regression is whether an enabled extension is both available to
 the selected web PHP SAPI and loaded by a newly created Site CLI container.
@@ -157,9 +152,9 @@ the stopped-state rejection, and candidate failure rollback. Runtime changes
 while MariaDB is stopped remain intentionally unsupported until MariaDB starts.
 
 Existing-installation behavior is understood: container-only extension
-changes are not auto-migrated. This is a documented manual upgrade step rather
-than an automatic data migration, and it must be included in user-facing 1.1.8
-upgrade notes.
+changes are not auto-migrated. This remains a documented manual upgrade step
+rather than an automatic data migration; see the 1.1.8 and 1.1.9 upgrade
+guidance.
 
 The focused Docker transition fixture and preflight unit test passed after the
 correction. The full Vhostra suite now passes 217 tests; the production build
@@ -215,4 +210,32 @@ executable. The version matrix is test evidence, not native-platform
 acceptance. Continue to run the relevant platform tests before packaging a
 release.
 
-Automated fixture: `test/php-extension-compatibility.mjs`.
+## Composer and CLI maintenance verification for 1.1.9
+
+After the original matrix, the focused 1.1.9 verification ran on
+native Linux ARM64 with OpenLiteSpeed for PHP 8.1, 8.2, 8.3, 8.4 and 8.5. All
+five fresh Site CLI environments reported Composer 2.11.4, completed Composer
+package installation and platform checks, and showed web/Site CLI ZIP and
+mbstring module availability from the managed extension selections. This
+focused check did not repeat Apache or Nginx configurations.
+
+The PHP 8.4 fixture also created and extracted a real ZIP archive with
+`ZipArchive`, verified Unicode case conversion using `mbstring`, ran one
+PHPUnit test (two assertions), checked Composer cache capacity and confirmed
+selected ZIP/mbstring state after runtime stop/start. Its Site CLI `/tmp` was a
+512 MiB tmpfs with `noexec,nosuid,nodev`; the cache check required at least
+100 MiB free. The test ran a Composer install in each of the five PHP versions.
+For PHP 8.1 this establishes Composer/PHP compatibility only; Laravel 10
+resolution remains subject to the documented security-advisory limitation.
+
+The inventory correction now treats a module actually loaded by a SAPI as
+installation evidence even when RPM package-name detection omits it. A focused
+unit regression test covers APCu and the XML modules. It does not infer a
+disabled installed extension from module loading; package inventory remains
+the evidence for that state.
+
+This is native ARM64 Docker evidence for OpenLiteSpeed and does not establish
+native x86_64, macOS or Windows runtime acceptance. The complete original
+15-combination PHP/server matrix was not repeated.
+
+Automated fixture: `test/php-extension-compatibility.mjs`. The focused 1.1.9 matrix passed locally on 2026-12-14. The release candidate also passed the blank-tag package workflow ([run 49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731)) and isolated Site CLI acceptance ([run 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)); see the [v1.1.9 release notes](release-notes-v1.1.9.md) for the published verification summary.
