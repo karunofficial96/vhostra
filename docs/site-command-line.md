@@ -46,6 +46,15 @@ The separate 15-combination matrix is the evidence for explicit fresh Site CLI
 XML module probes and Composer `check-platform-reqs` with and without dev
 requirements; those exact checks were not part of this acceptance job.
 
+The updated 1.1.9 candidate Site CLI acceptance passed on commit
+`23174c84f8ae833c1cfa4327073ca6b28a90db3e` ([workflow run
+49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)).
+The packaging workflow also passed on that commit with a blank tag and
+`publish=false` (run
+[49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731));
+all ten installer artifacts and their checksums are recorded in the
+[1.1.9 candidate release notes](release-notes-v1.1.9.md).
+
 The 1.1.9 maintenance candidate was additionally tested in disposable native
 Linux ARM64 OpenLiteSpeed runtimes for PHP 8.1–8.5. Each Site CLI reported
 Composer 2.11.4, completed a Composer package installation using ZIP archives,

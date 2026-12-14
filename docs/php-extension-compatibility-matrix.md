@@ -238,4 +238,4 @@ This is native ARM64 Docker evidence for OpenLiteSpeed and does not establish
 native x86_64, macOS or Windows runtime acceptance. The complete original
 15-combination PHP/server matrix was not repeated.
 
-Automated fixture: `test/php-extension-compatibility.mjs`.
+Automated fixture: `test/php-extension-compatibility.mjs`. The focused 1.1.9 matrix passed locally on 2026-12-14. The final candidate also passed the blank-tag package workflow ([run 49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731)) and isolated Site CLI acceptance ([run 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867)); see the [candidate release notes](release-notes-v1.1.9.md) for artifact hashes and sizes.

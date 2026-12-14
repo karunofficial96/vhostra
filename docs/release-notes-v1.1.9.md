@@ -42,8 +42,8 @@ self-update or bypass platform/security checks.
   applicable to unchanged server paths and was not repeated for this
   maintenance candidate.
 - Native x86_64, macOS and Windows runtime acceptance remains incomplete.
-  Candidate distribution packaging is pending the approved non-publishing
-  GitHub Actions workflow.
+  The non-publishing packaging workflow completed successfully for commit
+  `23174c84f8ae833c1cfa4327073ca6b28a90db3e` (run [49221579731](https://github.com/karunofficial96/vhostra/actions/runs/49221579731)); the isolated Site CLI acceptance passed in [run 49221579867](https://github.com/karunofficial96/vhostra/actions/runs/49221579867).
 
 ## Upgrade guidance
 
@@ -51,3 +51,31 @@ Review [the 1.1.9 upgrade guide](upgrade-v1.1.9.md). Preserve the prior
 Vhostra configuration and database backups, require healthy MariaDB for
 runtime reconciliation, and manually reselect any legacy container-only PHP
 extensions that should remain enabled.
+
+## Non-publishing candidate artifact verification
+
+The verified artifact came from the workflow above with a blank tag and
+`publish=false`. Its `release-manifest.json` and `SHA256SUMS` contained exactly
+ten installers. The aggregate artifact was downloaded to an isolated remote
+verification sandbox; each installer was streamed through SHA-256 and matched
+against both files. These are candidate artifact checksums, not published
+release assets. Sizes are bytes.
+
+| Installer | Size | SHA-256 |
+| --- | ---: | --- |
+| `Vhostra-1.1.9-linux-aarch64.rpm` | 89,145,213 | `e8bb4421d9b6a9b33d30c65f870d0b357e50afecf57dc6d0e873e9c97def4e89` |
+| `Vhostra-1.1.9-linux-amd64.deb` | 104,690,796 | `eea669fb87acfbee857ca0d9a8e3bbb028fa1cce76a235ce73f8c30ae43e1341` |
+| `Vhostra-1.1.9-linux-arm64.AppImage` | 133,626,280 | `2faa6f5e80d29530b4cebeb2c7411e20416660dd4867407783dfd2f1a46ec7d8` |
+| `Vhostra-1.1.9-linux-arm64.deb` | 99,806,880 | `101b385c3511ebde66b10811077af3d58b2507d8b298d9e279bb879b330e95e3` |
+| `Vhostra-1.1.9-linux-x86_64.AppImage` | 132,471,179 | `8adbb3add7a76b00dc7fe30cf62c7c8a6ee14bf0033863e59f7bb41c1ccad212` |
+| `Vhostra-1.1.9-linux-x86_64.rpm` | 93,919,105 | `26a361fd720c922523b1fd35cf35ad14c9eb042bdf72eda754cc4c887e26fcd8` |
+| `Vhostra-1.1.9-macos-arm64.dmg` | 137,399,651 | `c97e35e6ccc488b520a9b8a43dfd27871f2fd5659cb402a4dfc2a87d5e694e58` |
+| `Vhostra-1.1.9-macos-x64.dmg` | 144,521,351 | `617159d27b8ea2c7b8361dc064a55e4ac6b4a92bb07f86c4e7c62385002592e5` |
+| `Vhostra-1.1.9-windows-arm64.exe` | 121,450,508 | `cbc851a290336c8bbe26e9997948160246f0a093a0a2f60af7332a0bd3e3b6d5` |
+| `Vhostra-1.1.9-windows-x64.exe` | 127,099,611 | `061d371bd3fe719da60611673d94b3cff4f99fb7e9644742b27f28bcf0d1a609` |
+
+The first Linux x64 packaging attempt was blocked before package validation
+when the hosted Ubuntu runner received HTTP 403 from its preconfigured
+Microsoft APT feed during `apt-get update`. A single failed-job rerun succeeded,
+including the package build, inspection, CLI smoke test and artifact upload.
+No workflow security checks or package validation were skipped.
