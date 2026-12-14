@@ -41,8 +41,8 @@ RUN set -eu; \
     curl -fsSL https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar.asc -o /tmp/wp-cli.phar.asc; \
     gpg --batch --verify /tmp/wp-cli.phar.asc /tmp/wp-cli.phar; \
     install -m 0644 /tmp/wp-cli.phar /usr/local/share/vhostra/wp-cli.phar; \
-    curl -fsSL https://getcomposer.org/download/2.11.3/composer.phar -o /tmp/composer.phar; \
-    echo '04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec  /tmp/composer.phar' | sha256sum -c -; \
+    curl -fsSL https://getcomposer.org/download/2.11.4/composer.phar -o /tmp/composer.phar; \
+    echo '564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de  /tmp/composer.phar' | sha256sum -c -; \
     install -m 0644 /tmp/composer.phar /usr/local/share/vhostra/composer.phar; \
     rm -rf /tmp/wp-cli-gnupg /tmp/wp-cli.pgp /tmp/wp-cli.phar /tmp/wp-cli.phar.asc /tmp/composer.phar
 
